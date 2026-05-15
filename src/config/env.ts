@@ -50,9 +50,11 @@ export const env = {
         return process.env.CLOB_API_URL || "https://clob.polymarket.com";
     },
 
-    /** Proxy (smart) wallet address used by Polymarket for this EOA. */
+    /** Proxy (smart) wallet address used by Polymarket for this EOA. Must be set in .env. */
     get PROXY_WALLET_ADDRESS(): string {
-        return process.env.PROXY_WALLET_ADDRESS || "0xcbb677ebf16eb7b1d372499edaf01cb6b083de9b";
+        const v = process.env.PROXY_WALLET_ADDRESS;
+        if (!v) throw new Error("PROXY_WALLET_ADDRESS is not set in .env — required for order placement. Find your proxy wallet at https://polymarket.com/profile");
+        return v;
     },
 
     // --- RPC ---
@@ -119,7 +121,7 @@ export const env = {
     // --- API copy-trade (copytrade-api.ts) ---
     /** Poll interval in ms for fetching transactions. */
     get POLL_INTERVAL_MS(): number {
-        return parseNum(process.env.POLL_INTERVAL_MS, 1 * 100) || 30000;
+        return parseNum(process.env.POLL_INTERVAL_MS, 5000) || 5000;
     },
 
     /** Delay in ms between each wallet API request (rate limit). */

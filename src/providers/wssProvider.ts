@@ -15,3 +15,5 @@ export function getRealTimeDataClient(args?: RealTimeDataClientArgs): RealTimeDa
         ...args,
     });
 }
+
+// console.log("WS message received", data);

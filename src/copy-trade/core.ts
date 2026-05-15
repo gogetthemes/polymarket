@@ -13,8 +13,11 @@ import { displayWalletBalance, getAvailableBalance, validateSellOrderBalance } f
 import { notifyTelegramTargetTrade } from "../utils/telegram";
 import { env, POLYMARKET_COLLATERAL_SHORT } from "../config/env";
 import { startMonitoring as riskManagerStart } from "./risk-manager";
+import { handleIncomingTrade } from "../core/trade-engine";
 
-const CONFIG_PATH = resolve(process.cwd(), "src/config/config.json");
+/** Same project root as database.ts — not process.cwd() (breaks under MAMP/different launch dirs) */
+const PROJECT_ROOT = resolve(__dirname, "../..");
+const CONFIG_PATH = resolve(PROJECT_ROOT, "src/config/config.json");
 let WALLET_ORDER_SIZE: Record<string, number> = {};
 let TARGET_WALLETS: string[] = [];
 if (existsSync(CONFIG_PATH)) {
@@ -376,13 +379,32 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
     const transactionHash = trade.transactionHash;
 
     if (side !== "BUY" && side !== "SELL") return;
-    if (side === "SELL") return;
-
-    if (!is5mOr15mCryptoMarket(trade)) {
-        tradesSkipped++;
-        logToFile(`SKIPPED: Not 5m/15m crypto market - ${trade.slug || trade.eventSlug || "N/A"}`);
+    if (side === "SELL") {
+        // Bridge SELL to dashboard DB so paper positions get closed
+        if (sourceWallet) {
+            try {
+                await handleIncomingTrade({
+                    sourceWallet,
+                    asset: tokenId,
+                    conditionId,
+                    marketSlug: trade.slug,
+                    market: trade.title || trade.slug || trade.eventSlug || conditionId.substring(0, 20),
+                    outcome: trade.outcome,
+                    side: 'SELL',
+                    price: trade.price,
+                    size: trade.size ?? 0,
+                    txHash: transactionHash,
+                    eventSlug: trade.eventSlug,
+                    title: trade.title,
+                });
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error(`[Dashboard] Failed to record SELL: ${msg}`);
+            }
+        }
         return;
     }
+
     if (!sourceWallet || !(sourceWallet.toLowerCase() in WALLET_ORDER_SIZE)) {
         tradesSkipped++;
         logToFile(`SKIPPED: Wallet not in config - ${sourceWallet || "N/A"}`);
@@ -418,6 +440,36 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
     markTransactionAsSeen(transactionHash, conditionId, tokenId);
     if (side === "BUY") tokenIdsBuyInProgress.add(buyInProgressKey);
     void notifyTelegramTargetTrade(trade);
+
+    // Bridge to v2 dashboard DB: record for paper/real accounts watching this wallet
+    try {
+        await handleIncomingTrade({
+            sourceWallet: sourceWallet!,
+            asset: tokenId,
+            conditionId,
+            marketSlug: trade.slug,
+            market: trade.title || trade.slug || trade.eventSlug || conditionId.substring(0, 20),
+            outcome: trade.outcome,
+            side: side as 'BUY' | 'SELL',
+            price: trade.price,
+            size: trade.size ?? 0,
+            txHash: transactionHash,
+            eventSlug: trade.eventSlug,
+            title: trade.title,
+        });
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[Dashboard] Failed to record trade: ${msg}`);
+    }
+
+    // DRY_RUN: dashboard recorded above, skip real order placement
+    if (env.DRY_RUN) {
+        tradesDetected++;
+        tradesCopied++;
+        logToFile(`[DRY RUN] Would BUY | ${trade.title || trade.slug || conditionId.substring(0, 20)}`);
+        if (side === "BUY") tokenIdsBuyInProgress.delete(buyInProgressKey);
+        return;
+    }
 
     const price = trade.price || 0;
     const t = parseFloat(TICK_SIZE);

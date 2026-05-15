@@ -180,10 +180,14 @@ export class TradeOrderBuilder {
             }
 
             // Approve tokens immediately after buying so they can be sold without delay
-            try {
-                await approveTokensAfterBuy();
-            } catch (error) {
+            if (!env.DRY_RUN) {
+                try {
+                    await approveTokensAfterBuy();
+                } catch (error) {
                     console.log(`Failed to approve tokens after buy: ${error instanceof Error ? error.message : String(error)}`);
+                }
+            } else {
+                console.log("DRY_RUN=true → skipping token approvals");
             }
 
             console.log(

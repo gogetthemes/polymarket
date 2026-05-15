@@ -19,19 +19,21 @@ import {
     loadProcessedTrades,
     getTargetWallets,
     convertToTradePayload,
-    is5mOr15mCryptoMarket,
     getStats,
     LOG_FILE,
     logToFile,
     runPendingBuyCheck,
 } from "./copy-trade/core";
 import { runRiskCheck } from "./copy-trade/risk-manager";
+import { getAllAccounts, ensureDashboardAccounts } from "./services/wallet-service";
+import { DB_PATH } from "./db/database";
+import { startMarketResolver } from "./services/market-resolver";
 
 const POLL_INTERVAL_MS = env.POLL_INTERVAL_MS;
 
 async function fetchTradesFromWallet(wallet: string): Promise<any[]> {
     try {
-        const apiUrl = `https://data-api.polymarket.com/activity?user=${wallet}&limit=2&offset=0&sortBy=TIMESTAMP&sortDirection=DESC`;
+        const apiUrl = `https://data-api.polymarket.com/activity?user=${wallet}&limit=50&offset=0&sortBy=TIMESTAMP&sortDirection=DESC`;
         const response = await fetch(apiUrl, { method: "GET", headers: { Accept: "application/json" } });
         if (!response.ok) {
             logToFile(`API ERROR for wallet ${wallet}: ${response.status} ${response.statusText}`);
@@ -74,7 +76,19 @@ async function fetchTradesFromAPI(): Promise<any[]> {
     }
 }
 
+let pollCount = 0;
+
+function printStatus() {
+    const { tradesDetected, tradesCopied, tradesSkipped, tradesFailed } = getStats();
+    const time = new Date().toLocaleTimeString();
+    const mode = env.DRY_RUN ? '[DRY]' : '[LIVE]';
+    process.stdout.write(
+        `\r${mode} ${time} | Polls: ${pollCount} | Detected: ${tradesDetected} | Copied: ${tradesCopied} | Skipped: ${tradesSkipped} | Failed: ${tradesFailed}   `
+    );
+}
+
 async function pollAndProcessTrades() {
+    pollCount++;
     try {
         const trades = await fetchTradesFromAPI();
         for (const item of trades) {
@@ -82,24 +96,19 @@ async function pollAndProcessTrades() {
                 const trade = convertToTradePayload(item);
                 const side = (trade.side || "").toUpperCase();
                 if (side !== "BUY" && side !== "SELL") continue;
-                if (!is5mOr15mCryptoMarket(trade)) continue;
-                if (env.DRY_RUN) {
-                    console.log(`   [DRY RUN] Would process ${side} | ${trade.title || trade.slug || trade.conditionId?.slice(0, 16)}...`);
-                } else {
-                    await processTrade(trade);
-                }
+                console.log(`[CopyTrade] Processing trade: conditionId=${trade.conditionId || 'MISSING'}, asset=${trade.asset}, side=${side}, market=${trade.title?.substring(0, 30)}`);
+                await processTrade(trade);
                 await new Promise((r) => setTimeout(r, 500));
             } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error);
-                console.log(`Error processing trade: ${msg.substring(0, 100)}`);
                 logToFile(`TRADE PROCESSING ERROR: ${msg}`);
             }
         }
     } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        console.log(`Poll error: ${msg.substring(0, 100)}`);
         logToFile(`POLL ERROR: ${msg}`);
     }
+    printStatus();
 }
 
 async function main() {
@@ -123,6 +132,16 @@ async function main() {
     console.log(`Log: ${LOG_FILE}\n`);
 
     loadProcessedTrades();
+
+    // Auto-seed dashboard DB: create a paper account for each target wallet if not already tracked
+    const seeded = ensureDashboardAccounts(TARGET_WALLETS, {
+        mode: env.DRY_RUN ? 'paper' : 'real',
+        initial_balance: env.DRY_RUN ? 1000 : 0,
+    });
+    const existingAccounts = getAllAccounts();
+    if (seeded > 0) console.log(`📊 Dashboard: created ${seeded} account(s) for new wallets`);
+    else console.log(`📊 Dashboard: ${existingAccounts.length} account(s) already tracked`);
+    console.log(`💾 Dashboard DB: ${DB_PATH}`);
 
     if (!existsSync(LOG_FILE)) {
         writeFileSync(
@@ -151,11 +170,13 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
         console.log(`CLOB error (continuing): ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    if (env.ORDER_SIZE_IN_TOKENS && client) {
+    if (env.DRY_RUN) {
+        console.log(`✅ Paper mode: real wallet balance not required ($1000 virtual)`);
+    } else if (env.ORDER_SIZE_IN_TOKENS && client) {
         try {
             const balance = await getAvailableBalance(client, AssetType.COLLATERAL);
             if (balance <= 0) {
-                console.log("❌ Wallet balance is zero");
+                console.log("❌ Wallet balance is zero — add pUSD to your Polymarket wallet");
                 process.exit(1);
             }
             console.log(`✅ Balance: $${balance.toFixed(2)} ${POLYMARKET_COLLATERAL_SHORT}`);
@@ -164,12 +185,16 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
         }
     }
 
-    try {
-        await approveUSDCAllowance();
-        if (client) await updateClobBalanceAllowance(client);
-        console.log("✅ Allowances set\n");
-    } catch (_) {
-        console.log("Allowances failed – will retry on first trade\n");
+    if (!env.DRY_RUN) {
+        try {
+            await approveUSDCAllowance();
+            if (client) await updateClobBalanceAllowance(client);
+            console.log("✅ Allowances set\n");
+        } catch (_) {
+            console.log("Allowances failed – will retry on first trade\n");
+        }
+    } else {
+        console.log("ℹ️  Allowance setup skipped (DRY_RUN mode)\n");
     }
 
     console.log(`🎯 Polling every ${POLL_INTERVAL_MS / 1000}s...\n`);
@@ -177,6 +202,7 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
 
     await pollAndProcessTrades();
     const pollInterval = setInterval(pollAndProcessTrades, POLL_INTERVAL_MS);
+    const resolverInterval = startMarketResolver();
     /** Pending BUY: when price was below threshold, check until price > BUY_THRESHOLD then buy. Risk manager: sell if price < SELL_PRICE. */
     const RISK_CHECK_MS = 200;
     const riskInterval = setInterval(() => {
@@ -186,6 +212,7 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
 
     const shutdown = () => {
         clearInterval(pollInterval);
+        clearInterval(resolverInterval);
         clearInterval(riskInterval);
         const { tradesDetected, tradesCopied, tradesSkipped, tradesFailed } = getStats();
         logToFile(`Bot stopped. Detected: ${tradesDetected}, Copied: ${tradesCopied}, Skipped: ${tradesSkipped}, Failed: ${tradesFailed}`);

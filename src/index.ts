@@ -24,6 +24,11 @@ import {
     getWalletOrderSize,
 } from "./copy-trade/core";
 import type { TradeForProcess } from "./copy-trade/core";
+import { ensureDashboardAccounts, getAllAccounts } from "./services/wallet-service";
+import { DB_PATH } from "./db/database";
+
+import fs from "fs";
+
 
 async function main() {
     logger.info("Starting Polymarket Copy Trade (WebSocket)");
@@ -46,6 +51,15 @@ async function main() {
 
     loadProcessedTrades();
 
+    const TARGET_WALLETS = getTargetWallets();
+    const seeded = ensureDashboardAccounts(TARGET_WALLETS, {
+        mode: env.DRY_RUN ? 'paper' : 'real',
+        initial_balance: env.DRY_RUN ? 1000 : 0,
+    });
+    console.log(`📊 Dashboard DB: ${DB_PATH}`);
+    if (seeded > 0) console.log(`📊 Dashboard: created ${seeded} account(s) for config wallets`);
+    else console.log(`📊 Dashboard: ${getAllAccounts().length} account(s) ready`);
+
     let clobClient: Awaited<ReturnType<typeof getClobClient>> | null = null;
     if (enableCopyTrading) {
         try {
@@ -55,8 +69,12 @@ async function main() {
             process.exit(1);
         }
         await displayWalletBalance(clobClient);
-        await approveUSDCAllowance();
-        await updateClobBalanceAllowance(clobClient);
+        if (!env.DRY_RUN) {
+            await approveUSDCAllowance();
+            // await updateClobBalanceAllowance();
+        } else {
+            console.log("DRY_RUN=true → skipping approvals and allowances");
+        }
         if (env.ORDER_SIZE_IN_TOKENS) {
             await refreshCachedAvailableUsdc(clobClient);
             setInterval(async () => {
@@ -69,18 +87,25 @@ async function main() {
 
     const onMessage = async (_c: RealTimeDataClient, message: Message): Promise<void> => {
         // Log ALL WebSocket data to verify connection
-        
+    
         if (message.topic !== "activity" || message.type !== "trades") return;
         const payload = message.payload as TradePayload;
-        
+    
         const wallet = payload.proxyWallet?.toLowerCase();
-        
+    
         if (!wallet || !(wallet in WALLET_ORDER_SIZE) || WALLET_ORDER_SIZE[wallet] <= 0) return;
+    
+        // ✅ ДОБАВЛЕНО: лог всех трейдов в файл
+        fs.appendFileSync(
+            "trades.log",
+            JSON.stringify(payload) + "\n"
+        );
+    
         console.log(`[WS] topic=${message.topic} type=${message.type} payload=${JSON.stringify(message.payload)}`);
-
+    
         const tReceived = Date.now();
         console.log(`📥 Trade received | ${payload.side} ${payload.title || payload.slug} | $${payload.price} | wallet: ${wallet.substring(0, 10)}...`);
-
+    
         const trade: TradeForProcess = {
             asset: payload.asset,
             conditionId: payload.conditionId,
@@ -97,24 +122,9 @@ async function main() {
             transactionHash: payload.transactionHash,
             sourceWallet: payload.proxyWallet,
         };
-
+    
         try {
-            const configAmount = WALLET_ORDER_SIZE[wallet];
-            const amountUsdc = env.ORDER_SIZE_IN_TOKENS
-                ? Math.max(1, configAmount * (payload.price ?? 0))
-                : Math.max(1, configAmount);
-            if (env.DRY_RUN) {
-                console.log(
-                    `   [DRY RUN] Would place ${payload.side} | ` +
-                        `Market: ${payload.title || payload.slug} | ` +
-                        `Outcome: ${payload.outcome} | ` +
-                        `$${payload.price} × size ${payload.size} | ` +
-                        `Config: ${configAmount} → ~$${amountUsdc.toFixed(2)} ${POLYMARKET_COLLATERAL_SHORT}`
-                );
-                console.log(`   [DRY RUN] asset=${payload.asset?.substring(0, 20)}... tx=${payload.transactionHash?.substring(0, 16)}...`);
-            } else {
-                await processTrade(trade);
-            }
+            await processTrade(trade);
         } catch (err) {
             console.log("Copy trade error", err);
         }
