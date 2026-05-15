@@ -11,7 +11,7 @@ type AccountRow = Omit<Account, 'source_wallets' | 'is_active'> & {
 function parseAccount(row: AccountRow): Account {
     return {
         ...row,
-        source_wallets: JSON.parse(row.source_wallets || '[]'),
+        source_wallets: JSON.parse(row.source_wallets || '[]').map((w: string) => w.toLowerCase()),
         is_active: row.is_active === 1,
     };
 }
@@ -38,6 +38,11 @@ export function createAccount(params: {
     const now = new Date().toISOString();
     const initialBalance = params.initial_balance ?? 1000;
 
+    // Нормализуем source_wallets: удаляем пустые строки, приводим к lowercase
+    const normalizedSourceWallets = (params.source_wallets || [])
+        .map(w => w.trim().toLowerCase())
+        .filter(w => w.length > 0);
+
     db.prepare(`
         INSERT INTO accounts (id, name, wallet_address, source_wallets, mode, initial_balance, current_balance, is_active, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
@@ -45,7 +50,7 @@ export function createAccount(params: {
         id,
         params.name,
         params.wallet_address ?? '',
-        JSON.stringify(params.source_wallets ?? []),
+        JSON.stringify(normalizedSourceWallets),
         params.mode ?? 'paper',
         initialBalance,
         initialBalance,
@@ -53,6 +58,8 @@ export function createAccount(params: {
     );
 
     createDefaultStrategy(id, strategyId);
+
+    console.log(`[Account] Created account "${params.name}" | mode=${params.mode ?? 'paper'} | source_wallets=${JSON.stringify(normalizedSourceWallets)}`);
 
     return getAccountById(id)!;
 }
@@ -72,7 +79,15 @@ export function updateAccount(id: string, updates: Partial<{
 
     if (updates.name !== undefined) { fields.push('name = ?'); values.push(updates.name); }
     if (updates.wallet_address !== undefined) { fields.push('wallet_address = ?'); values.push(updates.wallet_address); }
-    if (updates.source_wallets !== undefined) { fields.push('source_wallets = ?'); values.push(JSON.stringify(updates.source_wallets)); }
+    if (updates.source_wallets !== undefined) {
+        // Нормализуем source_wallets: удаляем пустые строки, приводим к lowercase
+        const normalizedSourceWallets = (updates.source_wallets || [])
+            .map(w => w.trim().toLowerCase())
+            .filter(w => w.length > 0);
+        fields.push('source_wallets = ?');
+        values.push(JSON.stringify(normalizedSourceWallets));
+        console.log(`[Account] Updated source_wallets for "${account.name}" to: ${JSON.stringify(normalizedSourceWallets)}`);
+    }
     if (updates.mode !== undefined) { fields.push('mode = ?'); values.push(updates.mode); }
     if (updates.is_active !== undefined) { fields.push('is_active = ?'); values.push(updates.is_active ? 1 : 0); }
 
@@ -97,13 +112,29 @@ export function resumeAccount(id: string): Account | null {
     return updateAccount(id, { is_active: true });
 }
 
+/**
+ * Получить все активные аккаунты, которые отслеживают этот кошелек
+ * КРИТИЧЕСКИ ВАЖНО: все сравнения в lowercase
+ */
 export function getAccountsForSourceWallet(walletAddress: string): Account[] {
-    const needle = walletAddress.toLowerCase();
+    if (!walletAddress) {
+        console.warn(`[Wallet Service] getAccountsForSourceWallet called with empty wallet`);
+        return [];
+    }
+
+    const needle = walletAddress.toLowerCase().trim();
     const all = getAllAccounts();
-    return all.filter(acc =>
-        acc.is_active &&
-        acc.source_wallets.map(w => w.toLowerCase()).includes(needle)
-    );
+    const matching = all.filter(acc => {
+        if (!acc.is_active) return false;
+        // Все адреса уже в lowercase благодаря parseAccount
+        return acc.source_wallets.includes(needle);
+    });
+
+    if (matching.length === 0) {
+        console.warn(`[Wallet Service] No active accounts found for source_wallet: ${needle}`);
+    }
+
+    return matching;
 }
 
 /**
@@ -123,8 +154,10 @@ export function ensureDashboardAccounts(
     const initialBalance = options.initial_balance ?? (mode === 'paper' ? 1000 : 0);
 
     for (const wallet of targetWallets) {
-        const key = wallet.toLowerCase();
+        const key = wallet.toLowerCase().trim();
+        if (!key) continue; // Пропускаем пустые адреса
         if (tracked.has(key)) continue;
+
         const shortAddr = `${wallet.substring(0, 6)}...${wallet.substring(wallet.length - 4)}`;
         createAccount({
             name: `Copy ${shortAddr}`,
@@ -135,6 +168,11 @@ export function ensureDashboardAccounts(
         tracked.add(key);
         seeded++;
     }
+
+    if (seeded > 0) {
+        console.log(`[Wallet Service] Auto-created ${seeded} dashboard account(s) for target wallets`);
+    }
+
     return seeded;
 }
 
