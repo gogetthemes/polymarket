@@ -72,6 +72,7 @@ function nextBoundaryByResolution(resolutionMinutes: 5 | 15): number {
  * resolutionMinutes: 5 or 15; default 5.
  */
 export function startMonitoring(tokenId: string, conditionId: string, buyPrice: number, resolutionMinutes: 5 | 15 = 5): void {
+    if (!env.RISK_MANAGER_ENABLED) return;
     const now = Date.now();
     const windowEndMs = now + resolutionMinutes * 60 * 1000;
     const t = new Date(windowEndMs);
@@ -178,6 +179,16 @@ function parsePrice(priceResp: unknown): number | null {
  * Run one risk check: for each token, if past its window end remove it; else
  * fetch sell price and sell if price < SELL_PRICE. Call this periodically (e.g. every 20s).
  */
+/** Sell all held tokens for copy-target exit (stops risk monitoring for this token). */
+export async function sellForCopyTarget(
+    client: ClobClient,
+    tokenId: string,
+    conditionId: string
+): Promise<boolean> {
+    monitored.delete(tokenId);
+    return sellToken(client, tokenId, conditionId, 0);
+}
+
 export async function runRiskCheck(): Promise<void> {
     if (riskCheckRunning) return;
     riskCheckRunning = true;

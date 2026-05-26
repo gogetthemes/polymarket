@@ -8,7 +8,7 @@ import { ensureCredentialOnDisk, getCredentialPath } from "../security/createCre
 
 // Cache for ClobClient instance to avoid repeated initialization
 let cachedClient: ClobClient | null = null;
-let cachedConfig: { chainId: number; host: string } | null = null;
+let cachedConfig: { chainId: number; host: string; signatureType: number } | null = null;
 
 /**
  * Initialize ClobClient from credentials (cached singleton)
@@ -35,9 +35,11 @@ export async function getClobClient(): Promise<ClobClient> {
     const host = env.CLOB_API_URL;
 
     // Return cached client if config hasn't changed
-    if (cachedClient && cachedConfig && 
-        cachedConfig.chainId === chainId && 
-        cachedConfig.host === host) {
+    const signatureType = env.SIGNATURE_TYPE;
+    if (cachedClient && cachedConfig &&
+        cachedConfig.chainId === chainId &&
+        cachedConfig.host === host &&
+        cachedConfig.signatureType === signatureType) {
         return cachedClient;
     }
 
@@ -66,10 +68,10 @@ export async function getClobClient(): Promise<ClobClient> {
         chain: chainId,
         signer: wallet,
         creds: apiKeyCreds,
-        signatureType: 2,
+        signatureType,
         funderAddress: proxyWalletAddress,
     });
-    cachedConfig = { chainId, host };
+    cachedConfig = { chainId, host, signatureType };
 
     return cachedClient;
 }

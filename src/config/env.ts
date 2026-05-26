@@ -5,14 +5,23 @@
  * Copy .env.example to .env and fill in your values.
  */
 
-import { resolve } from "path";
+import { isAbsolute, resolve } from "path";
 import { config as dotenvConfig } from "dotenv";
 
-// Load .env from project root (only first import runs this)
-dotenvConfig({ path: resolve(process.cwd(), ".env") });
+// Load .env from project root (stable even if process.cwd() is not the repo root)
+export const projectRoot = resolve(__dirname, "..", "..");
+
+function resolveProjectPath(value: string | undefined, fallback: string): string {
+    const raw = value?.trim() || fallback;
+    return isAbsolute(raw) ? raw : resolve(projectRoot, raw);
+}
+
+export const envFilePath = resolveProjectPath(process.env.ENV_FILE, ".env");
+dotenvConfig({ path: envFilePath });
 
 export type TickSize = "0.1" | "0.01" | "0.001" | "0.0001";
 export type OrderTypeEnv = "FAK" | "FOK";
+export type WalletProviderEnv = "phantom" | "metamask" | "other";
 
 /** Polygon mainnet */
 const CHAIN_ID_DEFAULT = 137;
@@ -30,6 +39,21 @@ function parseNum(value: string | undefined, defaultVal: number): number {
     return Number.isNaN(n) ? defaultVal : n;
 }
 
+function parseBool(value: string | undefined, defaultVal: boolean): boolean {
+    if (value === undefined || value === "") return defaultVal;
+    const v = value.trim().toLowerCase();
+    if (v === "true" || v === "1" || v === "yes") return true;
+    if (v === "false" || v === "0" || v === "no") return false;
+    return defaultVal;
+}
+
+function parseWalletProvider(value: string | undefined): WalletProviderEnv {
+    const v = value?.trim().toLowerCase();
+    if (v === "metamask") return "metamask";
+    if (v === "other") return "other";
+    return "phantom";
+}
+
 /**
  * Central env object – single source of truth for all environment variables.
  */
@@ -37,7 +61,9 @@ export const env = {
     // --- Wallet & chain ---
     /** Private key of the trading wallet (required for trading/redemption). */
     get PRIVATE_KEY(): string | undefined {
-        return process.env.PRIVATE_KEY;
+        const v = process.env.PRIVATE_KEY?.trim();
+        if (!v) return undefined;
+        return v.startsWith("0x") ? v : `0x${v}`;
     },
 
     /** Chain ID (137 = Polygon mainnet, 80002 = Amoy testnet). */
@@ -50,11 +76,55 @@ export const env = {
         return process.env.CLOB_API_URL || "https://clob.polymarket.com";
     },
 
+    /** Instance data directory: DB, heartbeat, and other mutable state. */
+    get DATA_DIR(): string {
+        return resolveProjectPath(process.env.DATA_DIR, "data");
+    },
+
+    /** Instance log directory: copytrade logs and processed-trade state. */
+    get LOG_DIR(): string {
+        return resolveProjectPath(process.env.LOG_DIR, "log");
+    },
+
+    /** Heartbeat file read by dashboard status. */
+    get HEARTBEAT_PATH(): string {
+        return resolveProjectPath(process.env.HEARTBEAT_PATH, "data/copytrade_heartbeat.json");
+    },
+
+    /** CLOB API credential file. Keep this separate per Polymarket account. */
+    get CREDENTIAL_PATH(): string {
+        return resolveProjectPath(process.env.CREDENTIAL_PATH, "src/data/credential.json");
+    },
+
     /** Proxy (smart) wallet address used by Polymarket for this EOA. Must be set in .env. */
     get PROXY_WALLET_ADDRESS(): string {
-        const v = process.env.PROXY_WALLET_ADDRESS;
+        const v = this.PROXY_WALLET_ADDRESS_OPTIONAL;
         if (!v) throw new Error("PROXY_WALLET_ADDRESS is not set in .env — required for order placement. Find your proxy wallet at https://polymarket.com/profile");
         return v;
+    },
+
+    /** Proxy wallet if set; undefined otherwise (balance UI can still explain what's missing). */
+    get PROXY_WALLET_ADDRESS_OPTIONAL(): string | undefined {
+        const v = process.env.PROXY_WALLET_ADDRESS?.trim();
+        return v || undefined;
+    },
+
+    /**
+     * Polymarket CLOB signature type for this account:
+     * 0 = EOA, 1 = email/Magic proxy, 2 = browser wallet/Gnosis Safe, 3 = EIP-1271 smart contract wallet (Phantom setup here).
+     */
+    get SIGNATURE_TYPE(): number {
+        return parseNum(process.env.SIGNATURE_TYPE, 3);
+    },
+
+    /** Wallet/provider used to create the Polymarket account. Phantom is the default. */
+    get WALLET_PROVIDER(): WalletProviderEnv {
+        return parseWalletProvider(process.env.WALLET_PROVIDER);
+    },
+
+    /** True when bot will place real orders on Polymarket CLOB (not simulation). */
+    get LIVE_TRADING(): boolean {
+        return !this.DRY_RUN;
     },
 
     // --- RPC ---
@@ -169,6 +239,14 @@ export const env = {
         return Number.isNaN(n) ? 0.98 : Math.max(0, Math.min(1, n));
     },
 
+    /**
+     * Independent stop-loss / take-profit monitor after each BUY.
+     * Default false — copy bot exits when the target wallet SELLs (same as paper dashboard).
+     */
+    get RISK_MANAGER_ENABLED(): boolean {
+        return parseBool(process.env.RISK_MANAGER_ENABLED, false);
+    },
+
     /** Pending BUY: only buy when price > BUY_THRESHOLD and at least this many seconds have passed since the previous 5-minute boundary (default 210s). */
     get PENDING_BUY_TIME_THRESHOLD_SECONDS(): number {
         const v = process.env.PENDING_BUY_TIME_THRESHOLD_SECONDS;
@@ -219,6 +297,27 @@ export const env = {
         return process.env.INDEX_SETS;
     },
 };
+
+export function walletProviderLabel(provider: WalletProviderEnv = env.WALLET_PROVIDER): string {
+    if (provider === "metamask") return "MetaMask";
+    if (provider === "other") return "EVM wallet";
+    return "Phantom Wallet";
+}
+
+export function signatureTypeLabel(signatureType = env.SIGNATURE_TYPE): string {
+    switch (signatureType) {
+        case 0:
+            return "EOA";
+        case 1:
+            return "email/Magic proxy";
+        case 2:
+            return `${walletProviderLabel()} browser wallet / Gnosis Safe`;
+        case 3:
+            return "EIP-1271 smart contract wallet";
+        default:
+            return "unknown signature type";
+    }
+}
 
 /**
  * Build RPC URL for a given chain ID.

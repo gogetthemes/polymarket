@@ -1,8 +1,14 @@
 node_modules/
 dist/
+Alihandro/
 .env
+.env.*
+!.env.*.example
 src/data/credential.json
+src/data/credential.*.json
 src/data/token-holding.json
 log/
+log-*/
+data-*/
 src/data/wallet-holdings-sync.json
 *.log

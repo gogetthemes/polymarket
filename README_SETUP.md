@@ -2,7 +2,7 @@
 
 ## Requirements
 - Node.js 18+ (https://nodejs.org)
-- A Polymarket wallet with USDC on Polygon
+- Phantom Wallet with an EVM/Polygon Polymarket account and pUSD/USDC on Polygon
 
 ---
 
@@ -21,6 +21,8 @@ Key variables to set in `.env`:
 ```
 PRIVATE_KEY=your_wallet_private_key_here
 CHAIN_ID=137
+WALLET_PROVIDER=phantom
+SIGNATURE_TYPE=3
 ```
 
 ---

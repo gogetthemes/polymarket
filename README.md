@@ -30,7 +30,7 @@ Before you start, ensure you have:
 |-------------|---------|
 | **Node.js** | Version 18 or higher. Check with `node -v`. |
 | **npm** | Comes with Node.js. Check with `npm -v`. |
-| **Polygon wallet** | A wallet (e.g. MetaMask) on Polygon with some USDC for trading. |
+| **Polygon wallet** | Phantom Wallet with an EVM/Polygon account and pUSD/USDC for trading. |
 | **Polymarket account** | You need your **proxy (smart) wallet** address from Polymarket (see [Finding your proxy wallet](#finding-your-proxy-wallet)). |
 
 ---
@@ -49,7 +49,8 @@ Before you start, ensure you have:
    ```
 
 3. **Edit `.env` – set these required values**
-   - `PRIVATE_KEY` – Your wallet private key (e.g. from MetaMask: Account → three dots → Account details → Export Private Key). Must start with `0x`.
+   - `PRIVATE_KEY` – Your Phantom EVM/Polygon private key. Do not use a Solana secret key. Must start with `0x`.
+   - `WALLET_PROVIDER=phantom` and `SIGNATURE_TYPE=3` – Use the EIP-1271 smart-contract wallet signer type for this Phantom/Polymarket account.
    - `PROXY_WALLET_ADDRESS` – Your Polymarket proxy wallet address (see [Finding your proxy wallet](#finding-your-proxy-wallet)).
    - `DRY_RUN=false` – So the bot places real orders (set `true` to only log, no orders).
 
@@ -95,7 +96,9 @@ Both use the same `.env` and `src/config/config.json`. Use one at a time.
    cp .env.example .env
    ```
    Open `.env` and set at least:
-   - `PRIVATE_KEY=0x...` (your EOA private key)
+   - `PRIVATE_KEY=0x...` (your Phantom EVM/Polygon private key)
+   - `WALLET_PROVIDER=phantom`
+   - `SIGNATURE_TYPE=3`
    - `PROXY_WALLET_ADDRESS=0x...` (your Polymarket proxy)
    - `DRY_RUN=false` (to allow real buy/sell)
 
@@ -155,7 +158,7 @@ Then open `.env` in a text editor and replace the placeholder values.
 
 | Variable | Example | Description |
 |----------|---------|-------------|
-| `PRIVATE_KEY` | `0xabc123...` | Your wallet (EOA) private key. Used to sign every order. Export from MetaMask (Account → ⋮ → Account details → Export Private Key). **Keep secret.** |
+| `PRIVATE_KEY` | `0xabc123...` | Your Phantom EVM/Polygon private key. Used to sign every order. Do not use a Solana secret key. **Keep secret.** |
 | `PROXY_WALLET_ADDRESS` | `0x875058B4...` | Your Polymarket proxy (smart) wallet address. This is where the exchange holds your positions. Required for the CLOB client. |
 
 #### Finding your proxy wallet
@@ -250,6 +253,8 @@ When both are set, the bot can send a notification when a target wallet trades.
 ```env
 PRIVATE_KEY=0xYourPrivateKeyHere
 PROXY_WALLET_ADDRESS=0xYourPolymarketProxyAddress
+WALLET_PROVIDER=phantom
+SIGNATURE_TYPE=3
 DRY_RUN=false
 ENABLE_COPY_TRADING=true
 ```
@@ -301,8 +306,10 @@ Quick reference for all supported variables. See [How to set environment variabl
 
 | Variable | Required | Default | Description |
 |----------|----------|--------|-------------|
-| `PRIVATE_KEY` | Yes | — | EOA private key. |
+| `PRIVATE_KEY` | Yes | — | Phantom EVM/Polygon private key. |
 | `PROXY_WALLET_ADDRESS` | Yes | — | Polymarket proxy wallet. |
+| `WALLET_PROVIDER` | No | `phantom` | Wallet label/provider for diagnostics. Use `phantom` for Phantom Wallet. |
+| `SIGNATURE_TYPE` | No | `3` | Polymarket CLOB signer type. `3` is EIP-1271 smart-contract wallet mode, required by this Phantom/Polymarket account. |
 | `DRY_RUN` | No | `true` | `false` = place orders; `true` = log only. |
 | `ENABLE_COPY_TRADING` | No | `true` | `false` = disable copy trading. |
 | `CHAIN_ID` | No | `137` | `137` = Polygon mainnet, `80002` = Amoy. |

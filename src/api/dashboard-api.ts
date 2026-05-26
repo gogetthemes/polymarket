@@ -1,19 +1,85 @@
 import express, { Request, Response } from "express";
 import cors from "cors";
 import { createServer } from 'http';
+import { existsSync, readFileSync } from 'fs';
 import { initWebSocketServer, broadcastLog } from './websocket-server';
 import accountsRouter from './routes/accounts';
 import tradesRouter from './routes/trades';
 import pnlRouter from './routes/pnl';
 import strategyRouter from './routes/strategy';
+import settingsRouter from './routes/settings';
 import { getOverallStats } from '../core/pnl-engine';
 import { getPaperPositions } from '../services/paper-trading';
-import { getAllAccounts, updateBalance } from '../services/wallet-service';
+import { getAllAccounts } from '../services/wallet-service';
 import { startMarketResolver } from '../services/market-resolver';
 import db, { DB_PATH } from '../db/database';
+import { TRADE_REALIZED_PNL_EXPR, TRADE_PNL_JOIN } from '../db/trade-queries';
 import { ensureDashboardAccounts } from '../services/wallet-service';
-import { getTargetWallets } from '../copy-trade/core';
+import { reloadWalletsFromDashboard, getTargetWallets } from '../copy-trade/core';
+import { getDistinctSourceWallets } from '../services/wallet-service';
 import { env } from '../config/env';
+import type { PolymarketBalanceSnapshot } from '../services/balance-sync';
+
+const HEARTBEAT_PATH = env.HEARTBEAT_PATH;
+const BALANCE_CACHE_TTL_MS = 5000;
+let balanceCache: {
+    expiresAt: number;
+    snapshot: PolymarketBalanceSnapshot | null;
+    error: string | null;
+} = {
+    expiresAt: 0,
+    snapshot: null,
+    error: null,
+};
+
+async function getCachedPolymarketBalance(): Promise<{
+    snapshot: PolymarketBalanceSnapshot | null;
+    error: string | null;
+}> {
+    if (!env.PRIVATE_KEY) {
+        return { snapshot: null, error: 'PRIVATE_KEY не задан в .env' };
+    }
+    const now = Date.now();
+    if (balanceCache.expiresAt > now) {
+        return {
+            snapshot: balanceCache.snapshot,
+            error: balanceCache.error,
+        };
+    }
+    try {
+        const { fetchPolymarketBalance } = await import('../services/balance-sync');
+        const snapshot = await fetchPolymarketBalance();
+        balanceCache = {
+            expiresAt: now + BALANCE_CACHE_TTL_MS,
+            snapshot,
+            error: null,
+        };
+        return { snapshot, error: null };
+    } catch (e) {
+        const error = e instanceof Error ? e.message : 'Failed to fetch Polymarket balance';
+        balanceCache = {
+            expiresAt: now + BALANCE_CACHE_TTL_MS,
+            snapshot: null,
+            error,
+        };
+        return { snapshot: null, error };
+    }
+}
+
+function readHeartbeat(): { active: boolean; last_seen: string | null; seconds_ago: number | null } {
+    try {
+        if (!existsSync(HEARTBEAT_PATH)) return { active: false, last_seen: null, seconds_ago: null };
+        const data = JSON.parse(readFileSync(HEARTBEAT_PATH, 'utf-8')) as { ts: number };
+        const secondsAgo = Math.round((Date.now() - data.ts) / 1000);
+        return {
+            active: secondsAgo < 120,
+            last_seen: new Date(data.ts).toISOString(),
+            seconds_ago: secondsAgo,
+        };
+    } catch {
+        return { active: false, last_seen: null, seconds_ago: null };
+    }
+}
 
 const app = express();
 const PORT = parseInt(process.env.DASHBOARD_PORT ?? '3001', 10);
@@ -26,9 +92,69 @@ app.use('/api/trades', tradesRouter);
 app.use('/api/pnl', pnlRouter);
 app.use('/api/strategy', strategyRouter);
 app.use('/api/strategies', strategyRouter);
+app.use('/api/settings', settingsRouter);
 
-app.get('/api/stats', (_req: Request, res: Response) => {
-    res.json(getOverallStats());
+app.get('/api/stats', async (_req: Request, res: Response) => {
+    const stats = getOverallStats();
+    const accountsRealBalance = stats.total_real_balance;
+
+    if (!env.PRIVATE_KEY) {
+        res.json({
+            ...stats,
+            accounts_real_balance: accountsRealBalance,
+            polymarket_wallet: {
+                configured: false,
+                proxy_address: '',
+                total: 0,
+                available: 0,
+                allowance: 0,
+                cash_total: 0,
+                cash_available: 0,
+                positions_value: 0,
+                portfolio_value: 0,
+                error: 'PRIVATE_KEY не задан в .env',
+            },
+        });
+        return;
+    }
+
+    const { snapshot: b, error } = await getCachedPolymarketBalance();
+    if (b) {
+        const display = b.portfolio_value;
+        res.json({
+            ...stats,
+            total_real_balance: display,
+            accounts_real_balance: accountsRealBalance,
+            polymarket_wallet: {
+                configured: true,
+                proxy_address: b.proxy_address,
+                total: b.total,
+                available: b.available,
+                allowance: b.allowance,
+                cash_total: b.cash_total,
+                cash_available: b.cash_available,
+                positions_value: b.positions_value,
+                portfolio_value: b.portfolio_value,
+            },
+        });
+        return;
+    }
+    res.json({
+        ...stats,
+        accounts_real_balance: accountsRealBalance,
+        polymarket_wallet: {
+            configured: true,
+            proxy_address: '',
+            total: 0,
+            available: 0,
+            allowance: 0,
+            cash_total: 0,
+            cash_available: 0,
+            positions_value: 0,
+            portfolio_value: 0,
+            error: error ?? 'Failed to fetch Polymarket balance',
+        },
+    });
 });
 
 app.get('/api/paper/positions', (req: Request, res: Response) => {
@@ -52,7 +178,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-app.get('/api/status', (_req: Request, res: Response) => {
+app.get('/api/status', async (_req: Request, res: Response) => {
     try {
         const tradeCount = (db.prepare('SELECT COUNT(*) as c FROM trades').get() as { c: number }).c;
         const accountCount = (db.prepare('SELECT COUNT(*) as c FROM accounts').get() as { c: number }).c;
@@ -66,7 +192,46 @@ app.get('/api/status', (_req: Request, res: Response) => {
             is_active: a.is_active,
             source_wallets: a.source_wallets,
         }));
-        const configWallets = getTargetWallets();
+        reloadWalletsFromDashboard();
+        const watchedWallets = getDistinctSourceWallets(true);
+        const heartbeat = readHeartbeat();
+        const tradesByMode = db.prepare(
+            "SELECT mode, COUNT(*) as count FROM trades GROUP BY mode"
+        ).all() as Array<{ mode: string; count: number }>;
+        const paperTrades = tradesByMode.find(r => r.mode === 'paper')?.count ?? 0;
+        const realTrades = tradesByMode.find(r => r.mode === 'real')?.count ?? 0;
+        const dryRun = env.DRY_RUN;
+
+        let polymarket_wallet: {
+            total: number; available: number; proxy_address: string;
+            cash_total?: number; cash_available?: number; positions_value?: number; portfolio_value?: number;
+            error?: string;
+        } | null = null;
+        if (env.PRIVATE_KEY) {
+            const { snapshot: b, error } = await getCachedPolymarketBalance();
+            if (b) {
+                polymarket_wallet = {
+                    total: b.total,
+                    available: b.available,
+                    proxy_address: b.proxy_address,
+                    cash_total: b.cash_total,
+                    cash_available: b.cash_available,
+                    positions_value: b.positions_value,
+                    portfolio_value: b.portfolio_value,
+                };
+            } else {
+                polymarket_wallet = {
+                    total: 0,
+                    available: 0,
+                    proxy_address: env.PROXY_WALLET_ADDRESS_OPTIONAL ?? '',
+                    cash_total: 0,
+                    cash_available: 0,
+                    positions_value: 0,
+                    portfolio_value: 0,
+                    error: error ?? 'Failed to fetch Polymarket balance',
+                };
+            }
+        }
 
         res.json({
             database_path: DB_PATH,
@@ -74,13 +239,28 @@ app.get('/api/status', (_req: Request, res: Response) => {
             pending_count: pendingCount,
             account_count: accountCount,
             accounts,
-            config_wallets: configWallets,
+            watched_wallets: watchedWallets,
+            config_wallets: watchedWallets,
             trades_by_status: tradesByStatus,
-            hint: tradeCount === 0 && pendingCount === 0
-                ? 'Restart copytrade after dashboard. Terminal "Copied" does not mean DB write — look for [Dashboard] Saved in bot logs.'
-                : tradeCount === 0 && pendingCount > 0
-                    ? `${pendingCount} trades in pending_trades (waiting for paper balance) — not shown on Trades page yet.`
-                    : undefined,
+            trades_paper: paperTrades,
+            trades_real: realTrades,
+            dry_run: dryRun,
+            live_trading: !dryRun,
+            polymarket_wallet,
+            copytrade_active: heartbeat.active,
+            copytrade_last_seen: heartbeat.last_seen,
+            copytrade_seconds_ago: heartbeat.seconds_ago,
+            hint: !heartbeat.active
+                ? 'Copytrade bot is NOT running. Start it: npm run copytrade (in project root, separate terminal).'
+                : tradeCount === 0 && pendingCount === 0
+                    ? 'Bot is running but no trades yet. Waiting for target wallet to make a trade.'
+                    : tradeCount === 0 && pendingCount > 0
+                        ? `${pendingCount} trade(s) queued in pending_trades (paper balance may be low).`
+                        : dryRun && tradeCount > 0
+                            ? `DRY_RUN=true: ${tradeCount} сделок только в дашборде (симуляция). На Polymarket ордеров нет. Поставьте DRY_RUN=false и перезапустите copytrade.`
+                            : !dryRun && paperTrades > 0 && realTrades === 0
+                                ? `${paperTrades} сделок в БД с mode=paper. Для Polymarket нужен аккаунт mode=real и DRY_RUN=false.`
+                                : undefined,
         });
     } catch (e) {
         res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
@@ -128,23 +308,49 @@ app.get('/api/health/detailed', async (_req: Request, res: Response) => {
     res.json(result);
 });
 
+app.get('/api/balance/diagnostic', async (_req: Request, res: Response) => {
+    try {
+        const { diagnosePolymarketBalance } = await import('../services/balance-sync');
+        const result = await diagnosePolymarketBalance();
+        res.json({
+            ...result,
+            dry_run: env.DRY_RUN,
+            live_trading: env.LIVE_TRADING,
+        });
+    } catch (e) {
+        res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
+    }
+});
+
+app.get('/api/balance/live', async (_req: Request, res: Response) => {
+    try {
+        const { fetchPolymarketBalance } = await import('../services/balance-sync');
+        const snapshot = await fetchPolymarketBalance();
+        res.json(snapshot);
+    } catch (e) {
+        res.status(500).json({ error: e instanceof Error ? e.message : 'Failed to fetch live balance' });
+    }
+});
+
 app.post('/api/balance/refresh', async (_req: Request, res: Response) => {
     try {
-        const { getClobClient } = await import('../providers/clobclient');
-        const { getAvailableBalance } = await import('../utils/balance');
-        const { AssetType } = await import('@polymarket/clob-client-v2');
-        const { env } = await import('../config/env');
-        if (!env.PRIVATE_KEY) {
-            res.status(400).json({ error: 'No PRIVATE_KEY configured — balance sync requires real wallet setup' });
-            return;
-        }
-        const client = await getClobClient();
-        const balance = await getAvailableBalance(client, AssetType.COLLATERAL);
-        const realAccounts = db.prepare("SELECT * FROM accounts WHERE mode = 'real'").all() as Array<{ id: string }>;
-        for (const acc of realAccounts) {
-            updateBalance(acc.id, balance);
-        }
-        res.json({ success: true, balance, accounts_updated: realAccounts.length });
+        const { syncPolymarketBalanceToAccounts } = await import('../services/balance-sync');
+        const result = await syncPolymarketBalanceToAccounts();
+        const displayBalance = result.balance.portfolio_value;
+        res.json({
+            success: true,
+            balance: displayBalance,
+            total: result.balance.total,
+            available: result.balance.available,
+            allowance: result.balance.allowance,
+            cash_total: result.balance.cash_total,
+            cash_available: result.balance.cash_available,
+            positions_value: result.balance.positions_value,
+            portfolio_value: result.balance.portfolio_value,
+            proxy_address: result.balance.proxy_address,
+            accounts_updated: result.accounts_updated,
+            warning: result.warning,
+        });
     } catch (e) {
         res.status(500).json({ error: e instanceof Error ? e.message : 'Balance refresh failed' });
     }
@@ -157,55 +363,6 @@ app.post('/api/market/resolve', async (_req: Request, res: Response) => {
         res.json({ success: true, message: 'Market resolution check completed' });
     } catch (e) {
         res.status(500).json({ error: e instanceof Error ? e.message : 'Resolution failed' });
-    }
-});
-
-app.get('/api/accounts/aggregate-stats', (_req: Request, res: Response) => {
-    try {
-        const accounts = db.prepare("SELECT * FROM accounts").all() as Array<{ id: string; mode: string; current_balance: number; initial_balance: number }>;
-
-        const totalBalance = accounts.reduce((sum, a) => sum + a.current_balance, 0);
-        const totalInitialBalance = accounts.reduce((sum, a) => sum + a.initial_balance, 0);
-
-        const trades = db.prepare("SELECT * FROM trades").all() as Array<{ status: string; notional_value: number; mode: string }>;
-
-        const totalTrades = trades.length;
-        const totalVolume = trades.reduce((sum, t) => sum + t.notional_value, 0);
-        const openTrades = trades.filter(t => t.status === 'OPEN' || t.status === 'RECEIVED' || t.status === 'EXECUTED').length;
-        const winTrades = trades.filter(t => t.status === 'WIN').length;
-        const lossTrades = trades.filter(t => t.status === 'LOSS').length;
-        const drawTrades = trades.filter(t => t.status === 'DRAW').length;
-
-        const closedTrades = trades.filter(t => ['CLOSED', 'WIN', 'LOSS', 'DRAW'].includes(t.status));
-        const pnlTrades = db.prepare(`
-            SELECT t.*, p.realized_pnl FROM trades t
-            LEFT JOIN (SELECT trade_id, realized_pnl, MAX(timestamp) as max_ts FROM pnl_history GROUP BY trade_id) p
-            ON p.trade_id = t.id
-            WHERE t.status IN ('CLOSED', 'WIN', 'LOSS', 'DRAW')
-        `).all() as Array<{ realized_pnl: number }>;
-
-        const totalPnl = pnlTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
-        const winRate = closedTrades.length > 0 ? (winTrades / closedTrades.length) * 100 : 0;
-
-        const roi = totalInitialBalance > 0 ? ((totalPnl / totalInitialBalance) * 100) : 0;
-
-        res.json({
-            total_accounts: accounts.length,
-            active_accounts: accounts.filter(a => a.current_balance > 0).length,
-            total_balance: Math.round(totalBalance * 100) / 100,
-            total_initial_balance: Math.round(totalInitialBalance * 100) / 100,
-            total_trades: totalTrades,
-            total_volume: Math.round(totalVolume * 100) / 100,
-            open_trades: openTrades,
-            win_trades: winTrades,
-            loss_trades: lossTrades,
-            draw_trades: drawTrades,
-            total_pnl: Math.round(totalPnl * 100) / 100,
-            win_rate: Math.round(winRate * 10) / 10,
-            roi: Math.round(roi * 10) / 10,
-        });
-    } catch (e) {
-        res.status(500).json({ error: e instanceof Error ? e.message : 'Failed to get aggregate stats' });
     }
 });
 
@@ -229,9 +386,8 @@ app.get('/api/accounts/:accountId/comparison', (req: Request, res: Response) => 
         const ourClosed = ourTrades.filter(t => ['CLOSED', 'WIN', 'LOSS'].includes(t.status));
 
         const ourPnlTrades = db.prepare(`
-            SELECT t.*, p.realized_pnl FROM trades t
-            LEFT JOIN (SELECT trade_id, realized_pnl, MAX(timestamp) as max_ts FROM pnl_history GROUP BY trade_id) p
-            ON p.trade_id = t.id
+            SELECT t.*, ${TRADE_REALIZED_PNL_EXPR} AS realized_pnl FROM trades t
+            ${TRADE_PNL_JOIN}
             WHERE t.account_id = ? AND t.status IN ('CLOSED', 'WIN', 'LOSS')
         `).all(accountId) as Array<{ realized_pnl: number }>;
         const ourPnl = ourPnlTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
@@ -246,9 +402,8 @@ app.get('/api/accounts/:accountId/comparison', (req: Request, res: Response) => 
         const sourceClosed = sourceTrades.filter(t => ['CLOSED', 'WIN', 'LOSS'].includes(t.status));
 
         const sourcePnlTrades = db.prepare(`
-            SELECT t.*, p.realized_pnl FROM trades t
-            LEFT JOIN (SELECT trade_id, realized_pnl, MAX(timestamp) as max_ts FROM pnl_history GROUP BY trade_id) p
-            ON p.trade_id = t.id
+            SELECT t.*, ${TRADE_REALIZED_PNL_EXPR} AS realized_pnl FROM trades t
+            ${TRADE_PNL_JOIN}
             WHERE t.source_wallet = ? AND t.status IN ('CLOSED', 'WIN', 'LOSS')
         `).all(sourceWallet) as Array<{ realized_pnl: number }>;
         const sourcePnl = sourcePnlTrades.reduce((sum, t) => sum + (t.realized_pnl ?? 0), 0);
@@ -290,6 +445,16 @@ app.get('/api/diagnostic/open-trades', (_req: Request, res: Response) => {
             trades: openTrades,
             message: openTrades.length === 0 ? 'No OPEN trades found. Trades may have different status (RECEIVED/EXECUTED/CLOSED/WIN/LOSS).' : undefined,
         });
+    } catch (e) {
+        res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
+    }
+});
+
+app.get('/api/diagnostic/open-trades-analysis', async (_req: Request, res: Response) => {
+    try {
+        const { analyzeOpenTrades } = await import('../services/open-trades-diagnostic');
+        const report = await analyzeOpenTrades(35);
+        res.json(report);
     } catch (e) {
         res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
     }
@@ -348,18 +513,25 @@ initWebSocketServer(server);
 
 server.listen(PORT, () => {
     const tradeCount = (db.prepare('SELECT COUNT(*) as c FROM trades').get() as { c: number }).c;
-    const wallets = getTargetWallets();
-    if (wallets.length > 0) {
-        ensureDashboardAccounts(wallets, {
-            mode: env.DRY_RUN ? 'paper' : 'real',
-            initial_balance: env.DRY_RUN ? 1000 : 0,
-        });
-    }
+    reloadWalletsFromDashboard();
     console.log(`\n🌐 Dashboard API running at http://localhost:${PORT}`);
     console.log(`📡 WebSocket available at ws://localhost:${PORT}/ws`);
     console.log(`📊 REST API at http://localhost:${PORT}/api`);
     console.log(`💾 Database: ${DB_PATH} (${tradeCount} trades)\n`);
     broadcastLog(`Dashboard API started on port ${PORT}`);
+
+    if (env.PRIVATE_KEY) {
+        void import('../services/balance-sync')
+            .then(m => m.syncPolymarketBalanceToAccounts())
+            .then(r => {
+                const b = r.balance.portfolio_value;
+                console.log(`💰 Auto balance sync: portfolio $${b.toFixed(2)} (${r.accounts_updated} real account(s))`);
+                if (r.warning) console.warn(`⚠️  ${r.warning}`);
+            })
+            .catch(e => {
+                console.warn(`⚠️  Balance auto-sync skipped: ${e instanceof Error ? e.message : String(e)}`);
+            });
+    }
 });
 
 const resolverInterval = startMarketResolver();

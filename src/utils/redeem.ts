@@ -12,7 +12,7 @@ import { resolve } from "path";
 import { existsSync, mkdirSync, appendFileSync } from "fs";
 
 const PROXY_WALLET_ADDRESS = env.PROXY_WALLET_ADDRESS;
-const LOG_DIR = resolve(process.cwd(), "log");
+const LOG_DIR = env.LOG_DIR;
 const REDEEM_LOG_FILE = resolve(LOG_DIR, "holdings-redeem.log");
 
 function redeemLog(line: string): void {
@@ -379,7 +379,7 @@ async function redeemPositionsViaSafe(
         const msg = initErr instanceof Error ? initErr.message : String(initErr);
         const err = initErr as { reason?: string; code?: string; data?: unknown };
         console.log("Safe.init failed.");
-        console.log("PROXY_WALLET_ADDRESS must be a Gnosis Safe (MetaMask users). MagicLink users use a different proxy and cannot use this path.");
+        console.log("PROXY_WALLET_ADDRESS must be a Gnosis Safe (browser-wallet users, including Phantom). MagicLink users use a different proxy and cannot use this path.");
         console.log("Error: " + msg);
         if (err.reason) console.log("Reason: " + err.reason);
         if (err.code) console.log("Code: " + err.code);
@@ -1481,4 +1481,3 @@ export async function redeemAllWinningMarketsFromAPI(options?: {
         throw error;
     }
 }
-

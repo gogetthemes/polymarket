@@ -6,18 +6,19 @@
  */
 
 import { writeFileSync, existsSync } from "fs";
-import { AssetType } from "@polymarket/clob-client-v2";
+import { AssetType, Chain } from "@polymarket/clob-client-v2";
 import type { ClobClient } from "@polymarket/clob-client-v2";
 import { getClobClient } from "./providers/clobclient";
 import logger from "./logger";
 import { approveUSDCAllowance, updateClobBalanceAllowance } from "./security/allowance";
 import { displayWalletBalance, getAvailableBalance } from "./utils/balance";
-import { env, POLYMARKET_COLLATERAL_SHORT } from "./config/env";
+import { env, POLYMARKET_COLLATERAL_SHORT, signatureTypeLabel, walletProviderLabel } from "./config/env";
 import {
     processTrade,
     refreshCachedAvailableUsdc,
     loadProcessedTrades,
     getTargetWallets,
+    reloadWalletsFromDashboard,
     convertToTradePayload,
     getStats,
     LOG_FILE,
@@ -25,11 +26,27 @@ import {
     runPendingBuyCheck,
 } from "./copy-trade/core";
 import { runRiskCheck } from "./copy-trade/risk-manager";
-import { getAllAccounts, ensureDashboardAccounts } from "./services/wallet-service";
+import { getAllAccounts } from "./services/wallet-service";
+import { getSignerEoaAddress } from "./services/balance-sync";
+import { getPolymarketProxyWalletAddress } from "./utils/proxyWallet";
 import { DB_PATH } from "./db/database";
 import { startMarketResolver } from "./services/market-resolver";
 
 const POLL_INTERVAL_MS = env.POLL_INTERVAL_MS;
+
+const HEARTBEAT_PATH = env.HEARTBEAT_PATH;
+
+let heartbeatStartedAt = Date.now();
+
+function writeHeartbeat() {
+    try {
+        writeFileSync(HEARTBEAT_PATH, JSON.stringify({
+            ts: Date.now(),
+            pid: process.pid,
+            started_at: heartbeatStartedAt,
+        }));
+    } catch (_) {}
+}
 
 async function fetchTradesFromWallet(wallet: string): Promise<any[]> {
     try {
@@ -59,7 +76,7 @@ async function fetchTradesFromWallet(wallet: string): Promise<any[]> {
 }
 
 async function fetchTradesFromAPI(): Promise<any[]> {
-    const TARGET_WALLETS = getTargetWallets();
+    const TARGET_WALLETS = reloadWalletsFromDashboard();
     if (!TARGET_WALLETS.length) return [];
     try {
         const results = await Promise.all(TARGET_WALLETS.map((w) => fetchTradesFromWallet(w)));
@@ -98,7 +115,7 @@ async function pollAndProcessTrades() {
                 if (side !== "BUY" && side !== "SELL") continue;
                 console.log(`[CopyTrade] Processing trade: conditionId=${trade.conditionId || 'MISSING'}, asset=${trade.asset}, side=${side}, market=${trade.title?.substring(0, 30)}`);
                 await processTrade(trade);
-                await new Promise((r) => setTimeout(r, 500));
+                await new Promise((r) => setTimeout(r, 50));
             } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error);
                 logToFile(`TRADE PROCESSING ERROR: ${msg}`);
@@ -108,15 +125,17 @@ async function pollAndProcessTrades() {
         const msg = error instanceof Error ? error.message : String(error);
         logToFile(`POLL ERROR: ${msg}`);
     }
+    writeHeartbeat();
     printStatus();
 }
 
 async function main() {
     logger.info("🤖 POLYMARKET COPY TRADE (API)");
+    reloadWalletsFromDashboard();
     const TARGET_WALLETS = getTargetWallets();
 
     if (!TARGET_WALLETS.length) {
-        console.log("❌ No target wallets in src/config/config.json");
+        console.log("❌ Нет кошельков для копирования. Добавьте аккаунты в дашборде с полем «Target Wallets».");
         process.exit(1);
     }
     if (!env.PRIVATE_KEY) {
@@ -125,7 +144,7 @@ async function main() {
     }
 
     console.log(
-        `Wallets: ${TARGET_WALLETS.length} | Order: ${env.ORDER_SIZE_IN_TOKENS ? "token amount" : `fixed ${POLYMARKET_COLLATERAL_SHORT} (config.json)`}`
+        `Wallets: ${TARGET_WALLETS.length} (from dashboard accounts) | Order: ${env.ORDER_SIZE_IN_TOKENS ? "token amount" : `fixed ${POLYMARKET_COLLATERAL_SHORT} (strategy default)`}`
     );
     console.log(`Mode: ${env.DRY_RUN ? "DRY RUN (no orders)" : "LIVE (orders enabled)"} | Poll: ${POLL_INTERVAL_MS / 1000}s | Telegram: ${env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID ? "on" : "off"}`);
     if (env.DRY_RUN) console.log("⚠️  DRY_RUN=true: Set DRY_RUN=false in .env to place real orders.");
@@ -133,15 +152,15 @@ async function main() {
 
     loadProcessedTrades();
 
-    // Auto-seed dashboard DB: create a paper account for each target wallet if not already tracked
-    const seeded = ensureDashboardAccounts(TARGET_WALLETS, {
-        mode: env.DRY_RUN ? 'paper' : 'real',
-        initial_balance: env.DRY_RUN ? 1000 : 0,
-    });
     const existingAccounts = getAllAccounts();
-    if (seeded > 0) console.log(`📊 Dashboard: created ${seeded} account(s) for new wallets`);
-    else console.log(`📊 Dashboard: ${existingAccounts.length} account(s) already tracked`);
+    console.log(`📊 Dashboard: ${existingAccounts.length} account(s), ${TARGET_WALLETS.length} target wallet(s) to poll`);
+    for (const w of TARGET_WALLETS) {
+        console.log(`   · ${w}`);
+    }
     console.log(`💾 Dashboard DB: ${DB_PATH}`);
+
+    // Dashboard "bot running" uses this file; write early so UI stays green during CLOB setup
+    writeHeartbeat();
 
     if (!existsSync(LOG_FILE)) {
         writeFileSync(
@@ -157,6 +176,24 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
     try {
         client = await getClobClient();
         console.log("✅ CLOB connected");
+        const eoa = getSignerEoaAddress();
+        const envProxy = env.PROXY_WALLET_ADDRESS_OPTIONAL;
+        if (eoa) console.log(`   EOA (PRIVATE_KEY): ${eoa}`);
+        if (envProxy) {
+            console.log(`   PROXY_WALLET_ADDRESS (.env): ${envProxy}`);
+            try {
+                const onChainProxy = await getPolymarketProxyWalletAddress(eoa!, env.CHAIN_ID as Chain);
+                console.log(`   Proxy for this key (on-chain): ${onChainProxy}`);
+                if (onChainProxy.toLowerCase() !== envProxy.toLowerCase()) {
+                    console.log("❌ PROXY MISMATCH — .env proxy ≠ proxy for this PRIVATE_KEY. Balance on site will not match CLOB.");
+                    console.log("   Fix PROXY_WALLET_ADDRESS in .env OR use the correct PRIVATE_KEY for polymarket.com/profile.");
+                }
+            } catch (_) {
+                console.log("   (Could not verify on-chain proxy — run: npm run balance)");
+            }
+        }
+        console.log(`   Wallet provider: ${walletProviderLabel()}`);
+        console.log(`   SIGNATURE_TYPE=${env.SIGNATURE_TYPE} (${signatureTypeLabel()})`);
         await displayWalletBalance(client);
         if (env.ORDER_SIZE_IN_TOKENS) {
             await refreshCachedAvailableUsdc(client);
@@ -172,16 +209,32 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
 
     if (env.DRY_RUN) {
         console.log(`✅ Paper mode: real wallet balance not required ($1000 virtual)`);
-    } else if (env.ORDER_SIZE_IN_TOKENS && client) {
+    } else if (client) {
         try {
-            const balance = await getAvailableBalance(client, AssetType.COLLATERAL);
-            if (balance <= 0) {
-                console.log("❌ Wallet balance is zero — add pUSD to your Polymarket wallet");
-                process.exit(1);
-            }
-            console.log(`✅ Balance: $${balance.toFixed(2)} ${POLYMARKET_COLLATERAL_SHORT}`);
+            await client.updateBalanceAllowance({ asset_type: AssetType.COLLATERAL });
         } catch (_) {
-            console.log("Balance check failed – continuing");
+            console.log("Balance sync (updateBalanceAllowance) failed – will retry on trade");
+        }
+        if (env.ORDER_SIZE_IN_TOKENS) {
+            try {
+                const balance = await getAvailableBalance(client, AssetType.COLLATERAL);
+                if (balance <= 0) {
+                    const eoa = getSignerEoaAddress();
+                    const proxy = env.PROXY_WALLET_ADDRESS_OPTIONAL;
+                    console.log(
+                        `⚠️  ${POLYMARKET_COLLATERAL_SHORT} balance is zero — bot will keep polling but skip orders until funds are available`
+                    );
+                    if (eoa) console.log(`   EOA (PRIVATE_KEY): ${eoa}`);
+                    if (proxy) console.log(`   Proxy (PROXY_WALLET_ADDRESS): ${proxy}`);
+                    console.log(
+                        "   CLOB reads balance on the proxy wallet from polymarket.com/profile — it must match the account where you deposited pUSD."
+                    );
+                } else {
+                    console.log(`✅ Balance: $${balance.toFixed(2)} ${POLYMARKET_COLLATERAL_SHORT}`);
+                }
+            } catch (_) {
+                console.log("Balance check failed – continuing; trades skipped until balance is readable");
+            }
         }
     }
 
@@ -200,6 +253,7 @@ Wallets: ${TARGET_WALLETS.length} | Poll: ${POLL_INTERVAL_MS / 1000}s
     console.log(`🎯 Polling every ${POLL_INTERVAL_MS / 1000}s...\n`);
     console.log(`🛡️ Risk manager: SELL_PRICE=${env.SELL_PRICE} (sell when price < this until next 5m mark)\n`);
 
+    writeHeartbeat();
     await pollAndProcessTrades();
     const pollInterval = setInterval(pollAndProcessTrades, POLL_INTERVAL_MS);
     const resolverInterval = startMarketResolver();

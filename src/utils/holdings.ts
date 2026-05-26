@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync } from "fs";
 import { resolve } from "path";
+import { env } from "../config/env";
 
 /**
  * Holdings structure: market_id (conditionId) -> { token_id: amount }
@@ -10,12 +11,16 @@ export interface TokenHoldings {
     };
 }
 
-const HOLDINGS_FILE = resolve(process.cwd(), "src/data/token-holding.json");
-const LOG_DIR = resolve(process.cwd(), "log");
+const HOLDINGS_FILE = resolve(env.DATA_DIR, "token-holding.json");
+const LOG_DIR = env.LOG_DIR;
 const HOLDINGS_LOG_FILE = resolve(LOG_DIR, "holdings-redeem.log");
 
 function ensureLogDir(): void {
     if (!existsSync(LOG_DIR)) mkdirSync(LOG_DIR, { recursive: true });
+}
+
+function ensureDataDir(): void {
+    if (!existsSync(env.DATA_DIR)) mkdirSync(env.DATA_DIR, { recursive: true });
 }
 
 function logToHoldingsFile(line: string): void {
@@ -47,6 +52,7 @@ export function loadHoldings(): TokenHoldings {
  */
 export function saveHoldings(holdings: TokenHoldings): void {
     try {
+        ensureDataDir();
         writeFileSync(HOLDINGS_FILE, JSON.stringify(holdings, null, 2));
     } catch (error) {
         console.log("Failed to save holdings", error);
@@ -148,4 +154,3 @@ export function clearHoldings(): void {
     saveHoldings({});
     console.log("All holdings cleared");
 }
-

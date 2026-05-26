@@ -86,6 +86,9 @@ export default function TradeTable({ trades, compact = false }: TradeTableProps)
                         <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Market</th>
                         {!compact && <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Side</th>}
                         <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Price</th>
+                        <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Coef</th>
+                        {!compact && <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Phase</th>}
+                        {!compact && <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Total</th>}
                         <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Size $</th>
                         <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">PnL</th>
                         <th className="pb-2 pr-4 text-xs text-text-muted font-medium uppercase tracking-wider">Status</th>
@@ -100,6 +103,7 @@ export default function TradeTable({ trades, compact = false }: TradeTableProps)
                             ? `${wallet.slice(0, 8)}...`
                             : wallet || '—';
                         const price = Number(trade.price);
+                        const coef = trade.entry_coefficient ?? (price > 0 ? 1 / price : 0);
                         const notional = Number(trade.notional_value);
                         return (
                         <tr key={trade.id} className="border-b border-border/50 table-row-hover">
@@ -121,6 +125,21 @@ export default function TradeTable({ trades, compact = false }: TradeTableProps)
                                 </td>
                             )}
                             <td className="py-2.5 pr-4 text-text-secondary">{Number.isFinite(price) ? price.toFixed(3) : '—'}</td>
+                            <td className="py-2.5 pr-4 text-text-secondary" title={`Implied prob ${(price * 100).toFixed(1)}%`}>
+                                {coef > 0 ? coef.toFixed(2) : '—'}
+                            </td>
+                            {!compact && (
+                                <td className="py-2.5 pr-4 text-text-secondary text-xs uppercase">
+                                    {trade.match_phase ?? '—'}
+                                </td>
+                            )}
+                            {!compact && (
+                                <td className="py-2.5 pr-4 text-text-secondary text-xs">
+                                    {trade.total_side
+                                        ? `${trade.total_side}${trade.total_line != null ? ` ${trade.total_line}` : ''}`
+                                        : '—'}
+                                </td>
+                            )}
                             <td className="py-2.5 pr-4 text-text-secondary">{Number.isFinite(notional) ? `$${notional.toFixed(2)}` : '—'}</td>
                             <td className={`py-2.5 pr-4 font-medium ${pnlClass(trade.realized_pnl)}`}>
                                 {trade.realized_pnl !== undefined && trade.realized_pnl !== null

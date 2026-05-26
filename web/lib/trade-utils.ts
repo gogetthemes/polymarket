@@ -6,6 +6,9 @@ export function normalizeTrade(row: Record<string, unknown>): Trade {
     const size = Number(row.size ?? 0);
     const notional = Number(row.notional_value ?? 0);
     const realized = row.realized_pnl != null ? Number(row.realized_pnl) : undefined;
+    const entryCoef = row.entry_coefficient != null
+        ? Number(row.entry_coefficient)
+        : (price > 0 ? 1 / price : undefined);
 
     return {
         id: String(row.id ?? ''),
@@ -27,6 +30,7 @@ export function normalizeTrade(row: Record<string, unknown>): Trade {
         tx_hash: row.tx_hash != null ? String(row.tx_hash) : undefined,
         mode: (String(row.mode ?? 'paper') === 'real' ? 'real' : 'paper') as Trade['mode'],
         exit_price: row.exit_price != null ? Number(row.exit_price) : undefined,
+        entry_coefficient: entryCoef !== undefined && Number.isFinite(entryCoef) ? entryCoef : undefined,
         realized_pnl: realized !== undefined && Number.isFinite(realized) ? realized : undefined,
     };
 }

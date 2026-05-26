@@ -1,7 +1,8 @@
 import { v4 as uuidv4 } from 'uuid';
 import db from '../db/database';
 import { recordPnl } from '../core/pnl-engine';
-import { getStrategyForAccount, calculateOrderSize } from '../core/strategy-engine';
+import { priceToCoefficient } from '../core/odds';
+import { resolveStrategyForTrade } from '../core/strategy-engine';
 import { emitEvent } from '../api/websocket-server';
 import type { Trade } from '../db/types';
 
@@ -22,11 +23,9 @@ export interface RealTradeInput {
 }
 
 export async function recordRealTrade(input: RealTradeInput, status: 'EXECUTED' | 'OPEN' = 'OPEN'): Promise<Trade> {
-    const strategy = getStrategyForAccount(input.accountId);
-    const notionalUsd = input.tradeSize * input.price;
-    const orderSizeUsd = strategy
-        ? calculateOrderSize(strategy.rules, notionalUsd, strategy.default_size)
-        : notionalUsd;
+    const resolved = resolveStrategyForTrade(input.accountId, input.tradeSize, input.price);
+    const orderSizeUsd = resolved.skipped ? 0 : resolved.orderSizeUsd;
+    const entryCoefficient = resolved.coefficient || priceToCoefficient(input.price);
 
     const tokens = input.side === 'BUY'
         ? orderSizeUsd / Math.max(input.price, 0.0001)
@@ -36,12 +35,12 @@ export async function recordRealTrade(input: RealTradeInput, status: 'EXECUTED' 
     const now = new Date().toISOString();
 
     db.prepare(`
-        INSERT INTO trades (id, account_id, source_wallet, asset, condition_id, market_slug, market, outcome, side, price, size, notional_value, status, entry_time, tx_hash, mode, end_date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'real', NULL)
+        INSERT INTO trades (id, account_id, source_wallet, asset, condition_id, market_slug, market, outcome, side, price, size, notional_value, entry_coefficient, status, entry_time, tx_hash, mode, end_date)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'real', NULL)
     `).run(
         tradeId, input.accountId, input.sourceWallet, input.asset, input.conditionId ?? null, input.marketSlug ?? null,
         input.market, input.outcome, input.side, input.price,
-        tokens, orderSizeUsd, status, now, input.txHash ?? null
+        tokens, orderSizeUsd, entryCoefficient, status, now, input.txHash ?? null
     );
 
     recordPnl(input.accountId, tradeId, 0, 0);
@@ -61,32 +60,39 @@ export async function closeRealTrade(
     exitPrice: number,
     txHash?: string
 ): Promise<Trade | null> {
-    const openTrade = db.prepare(
-        "SELECT * FROM trades WHERE account_id = ? AND asset = ? AND status = 'OPEN' AND mode = 'real' LIMIT 1"
-    ).get(accountId, asset) as Trade | undefined;
+    const openTrades = db.prepare(
+        "SELECT * FROM trades WHERE account_id = ? AND asset = ? AND status = 'OPEN' AND mode = 'real' ORDER BY entry_time ASC"
+    ).all(accountId, asset) as Trade[];
 
-    if (!openTrade) return null;
-
-    const pnl = exitPrice > 0
-        ? (openTrade.side === 'BUY' ? (exitPrice - openTrade.price) * openTrade.size : (openTrade.price - exitPrice) * openTrade.size)
-        : 0;
+    if (openTrades.length === 0) return null;
 
     const now = new Date().toISOString();
+    let lastClosed: Trade | null = null;
+    let totalPnl = 0;
 
-    db.prepare("UPDATE trades SET status = 'CLOSED', exit_time = ?, exit_price = ?, tx_hash = COALESCE(?, tx_hash) WHERE id = ?")
-        .run(now, exitPrice, txHash ?? null, openTrade.id);
+    for (const openTrade of openTrades) {
+        const pnl = exitPrice > 0
+            ? (openTrade.side === 'BUY' ? (exitPrice - openTrade.price) * openTrade.size : (openTrade.price - exitPrice) * openTrade.size)
+            : 0;
+        totalPnl += pnl;
 
-    recordPnl(accountId, openTrade.id, pnl, 0);
+        db.prepare("UPDATE trades SET status = 'CLOSED', exit_time = ?, exit_price = ?, tx_hash = COALESCE(?, tx_hash) WHERE id = ?")
+            .run(now, exitPrice, txHash ?? null, openTrade.id);
 
-    emitEvent({
-        type: 'POSITION_CLOSED',
-        timestamp: now,
-        data: { tradeId: openTrade.id, accountId, asset, exitPrice, pnl, mode: 'real' },
-    });
+        recordPnl(accountId, openTrade.id, pnl, 0);
 
-    emitEvent({ type: 'PNL_UPDATED', timestamp: now, data: { accountId, realized_pnl: pnl } });
+        emitEvent({
+            type: 'POSITION_CLOSED',
+            timestamp: now,
+            data: { tradeId: openTrade.id, accountId, asset, exitPrice, pnl, mode: 'real' },
+        });
 
-    return db.prepare('SELECT * FROM trades WHERE id = ?').get(openTrade.id) as Trade;
+        lastClosed = db.prepare('SELECT * FROM trades WHERE id = ?').get(openTrade.id) as Trade;
+    }
+
+    emitEvent({ type: 'PNL_UPDATED', timestamp: now, data: { accountId, realized_pnl: totalPnl } });
+
+    return lastClosed;
 }
 
 export function updateTradeStatus(tradeId: string, status: Trade['status']): void {

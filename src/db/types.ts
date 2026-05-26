@@ -12,6 +12,7 @@ export interface Account {
     current_balance: number;
     is_active: boolean;
     created_at: string;
+    strategy_template_id?: string | null;
 }
 
 export interface Strategy {
@@ -20,6 +21,18 @@ export interface Strategy {
     name: string;
     enabled: boolean;
     default_size: number;
+    min_coefficient?: number;
+    max_coefficient?: number;
+    min_entry_price?: number;
+    max_entry_price?: number;
+    min_target_notional?: number;
+    max_target_notional?: number;
+    max_signal_age_ms?: number;
+    market_cooldown_ms?: number;
+    match_phase_filter?: 'all' | 'prematch' | 'live';
+    strict_order_size?: boolean | number;
+    max_daily_trades_per_event?: number;
+    allowed_categories?: string[] | string | null;
 }
 
 export interface StrategyRule {
@@ -27,6 +40,10 @@ export interface StrategyRule {
     strategy_id: string;
     min_trade_size: number;
     max_trade_size: number;
+    min_coefficient?: number;
+    max_coefficient?: number;
+    min_entry_price?: number;
+    max_entry_price?: number;
     order_size_usd: number;
     priority: number;
 }
@@ -55,6 +72,17 @@ export interface Trade {
     tx_hash?: string;
     mode: AccountMode;
     exit_price?: number;
+    entry_coefficient?: number;
+    realized_pnl?: number;
+    match_phase?: 'prematch' | 'live' | 'unknown';
+    total_side?: 'over' | 'under' | null;
+    total_line?: number | null;
+    bet_type?: string;
+    sports_market_type?: string | null;
+    sport_label?: string | null;
+    market_category?: string | null;
+    market_tags?: string[] | string | null;
+    signal_lag_ms?: number | null;
 }
 
 export interface PnlHistory {
@@ -69,6 +97,8 @@ export interface PnlHistory {
 export interface AccountStats {
     account_id: string;
     total_trades: number;
+    open_trades: number;
+    closed_trades: number;
     winning_trades: number;
     losing_trades: number;
     win_rate: number;
@@ -77,6 +107,7 @@ export interface AccountStats {
     unrealized_pnl: number;
     roi: number;
     invested_capital: number;
+    avg_entry_coefficient?: number | null;
 }
 
 export interface DailyPnl {
@@ -95,6 +126,7 @@ export interface OverallStats {
     win_rate: number;
     total_trades: number;
     open_trades: number;
+    closed_trades: number;
     win_trades: number;
     loss_trades: number;
     draw_trades: number;

@@ -1,13 +1,13 @@
 import { ApiKeyCreds, ClobClient, Chain } from "@polymarket/clob-client-v2";
 import { writeFileSync, existsSync, readFileSync, mkdirSync } from "fs";
-import { resolve, dirname } from "path";
+import { dirname } from "path";
 import { Wallet } from "@ethersproject/wallet";
 import { env } from "../config/env";
 
 export const CREDENTIAL_RELATIVE_PATH = "src/data/credential.json";
 
 export function getCredentialPath(): string {
-    return resolve(process.cwd(), CREDENTIAL_RELATIVE_PATH);
+    return env.CREDENTIAL_PATH;
 }
 
 function isValidCreds(c: unknown): c is ApiKeyCreds {

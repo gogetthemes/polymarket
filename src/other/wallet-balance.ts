@@ -16,7 +16,7 @@
 
 import { Wallet } from "@ethersproject/wallet";
 import { AssetType, Chain } from "@polymarket/clob-client-v2";
-import { env, POLYMARKET_COLLATERAL_LABEL, POLYMARKET_COLLATERAL_SHORT } from "../config/env";
+import { env, POLYMARKET_COLLATERAL_LABEL, POLYMARKET_COLLATERAL_SHORT, signatureTypeLabel, walletProviderLabel } from "../config/env";
 import { getClobClient } from "../providers/clobclient";
 import { displayWalletBalance, getAvailableBalance } from "../utils/balance";
 import { getUsdcBalance } from "../utils/usdcBalance";
@@ -42,14 +42,33 @@ async function main() {
 
     // Proxy wallet (on-chain)
     let proxyWallet: string | null = null;
+    const envProxy = env.PROXY_WALLET_ADDRESS_OPTIONAL;
+    if (envProxy) {
+        console.log(`PROXY_WALLET_ADDRESS (.env): ${envProxy}`);
+    } else {
+        console.log("PROXY_WALLET_ADDRESS (.env): NOT SET");
+    }
+
     try {
         proxyWallet = await getPolymarketProxyWalletAddress(eoa.address, chainId);
-        console.log(`Proxy Wallet: ${proxyWallet}`);
+        console.log(`Proxy Wallet (on-chain for this EOA): ${proxyWallet}`);
+        if (envProxy && proxyWallet.toLowerCase() !== envProxy.toLowerCase()) {
+            console.log("❌ MISMATCH: .env PROXY_WALLET_ADDRESS ≠ proxy for this PRIVATE_KEY.");
+            console.log("   Fix: copy the on-chain line into .env, or use the PRIVATE_KEY for the Polymarket account you funded.");
+            console.log(`   polymarket.com/profile should show: ${envProxy}`);
+        } else if (envProxy) {
+            console.log("✅ Proxy in .env matches on-chain proxy for this key.");
+        }
     } catch (e) {
         console.log(`⚠️  Failed to resolve proxy wallet: ${e instanceof Error ? e.message : String(e)}`);
-        console.log(`Proxy Wallet (env default): ${env.PROXY_WALLET_ADDRESS}`);
-        proxyWallet = env.PROXY_WALLET_ADDRESS;
+        if (envProxy) {
+            console.log(`Using PROXY_WALLET_ADDRESS from .env: ${envProxy}`);
+            proxyWallet = envProxy;
+        }
     }
+
+    console.log(`Wallet provider (.env WALLET_PROVIDER): ${walletProviderLabel()}`);
+    console.log(`CLOB signatureType (.env SIGNATURE_TYPE): ${env.SIGNATURE_TYPE} (${signatureTypeLabel()})`);
 
     console.log("═══════════════════════════════════════");
 
@@ -86,4 +105,3 @@ main().catch((e) => {
     console.log("Fatal error", e);
     process.exit(1);
 });
-

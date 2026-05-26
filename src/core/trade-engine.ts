@@ -1,50 +1,56 @@
-import { getAccountsForSourceWallet, ensureDashboardAccounts } from '../services/wallet-service';
-import { env } from '../config/env';
-import { executePaperTrade, closePaperPosition, savePendingTrade } from '../services/paper-trading';
-import { recordRealTrade, closeRealTrade } from '../services/real-trading';
+import { resolveAccountsForCopiedTrade } from '../services/wallet-service';
+import { closePaperPosition, savePendingTrade } from '../services/paper-trading';
+import { closeRealTrade } from '../services/real-trading';
+import { mirrorCopiedTradeDetailed, type MirrorTradeInput, type MirrorTradeResult } from '../services/dashboard-mirror';
 import { emitEvent } from '../api/websocket-server';
 import db from '../db/database';
 
-export interface IncomingTrade {
+export type IncomingTrade = MirrorTradeInput;
+
+export interface LiveOrderRequest {
+    accountId: string;
+    accountName: string;
     sourceWallet: string;
     asset: string;
     conditionId?: string;
-    market?: string;
-    outcome?: string;
-    side: 'BUY' | 'SELL';
-    price: number;
-    size: number;
-    txHash?: string;
-    eventSlug?: string;
-    title?: string;
-    marketSlug?: string;
+    orderSizeUsd: number;
+    strictOrderSize: boolean;
+    maxDailyTradesPerEvent: number;
+    strategyResult: MirrorTradeResult;
 }
 
-export async function handleIncomingTrade(trade: IncomingTrade): Promise<void> {
-    let accounts = getAccountsForSourceWallet(trade.sourceWallet);
+export interface HandleIncomingTradeResult {
+    totalSaved: number;
+    paperSaved: number;
+    realSaved: number;
+    paperPending: number;
+    liveOrders: LiveOrderRequest[];
+}
 
-    // Auto-create dashboard account for this target wallet if missing
-    if (accounts.length === 0 && trade.sourceWallet) {
-        const seeded = ensureDashboardAccounts([trade.sourceWallet], {
-            mode: env.DRY_RUN ? 'paper' : 'real',
-            initial_balance: env.DRY_RUN ? 1000 : 0,
-        });
-        if (seeded > 0) {
-            console.log(`[Dashboard] Auto-created account for source_wallet ${trade.sourceWallet}`);
-        }
-        accounts = getAccountsForSourceWallet(trade.sourceWallet);
-    }
+function emptyResult(): HandleIncomingTradeResult {
+    return {
+        totalSaved: 0,
+        paperSaved: 0,
+        realSaved: 0,
+        paperPending: 0,
+        liveOrders: [],
+    };
+}
 
+export async function handleIncomingTradeDetailed(trade: IncomingTrade): Promise<HandleIncomingTradeResult> {
+    // resolveAccountsForCopiedTrade reads config.json directly — no circular import with copy-trade/core
+    const accounts = resolveAccountsForCopiedTrade(trade.sourceWallet);
     if (accounts.length === 0) {
-        console.warn(
-            `[Dashboard] No active account for source_wallet ${trade.sourceWallet} — trade NOT saved. ` +
-            `Add this address in Accounts → Source wallets (must match config.json).`
+        console.error(
+            `[Dashboard] TRADE NOT SAVED — no active account for source_wallet ${trade.sourceWallet}. ` +
+            `Add this address to «Target Wallets» on the account in dashboard and restart copytrade.`
         );
-        return;
+        return emptyResult();
     }
 
-    const market = trade.market || trade.title || trade.eventSlug || trade.conditionId?.substring(0, 20) || '';
+    const market = trade.market || trade.title || trade.eventSlug || trade.conditionId?.substring(0, 20) || 'Unknown market';
     const now = new Date().toISOString();
+    const result = emptyResult();
 
     emitEvent({
         type: 'TRADE_RECEIVED',
@@ -62,71 +68,89 @@ export async function handleIncomingTrade(trade: IncomingTrade): Promise<void> {
 
     for (const account of accounts) {
         try {
-            // Dedup: skip if this txHash already recorded for this account
+            // Dedup — skip if same txHash already saved for this account
             if (trade.txHash) {
                 const exists = db.prepare(
-                    'SELECT 1 FROM trades WHERE account_id = ? AND tx_hash = ? LIMIT 1'
-                ).get(account.id, trade.txHash);
+                    'SELECT 1 FROM trades WHERE account_id = ? AND tx_hash = ? AND asset = ? LIMIT 1'
+                ).get(account.id, trade.txHash, trade.asset);
                 if (exists) continue;
             }
 
-            if (account.mode === 'paper') {
-                if (trade.side === 'BUY') {
-                    const result = await executePaperTrade({
+            if (trade.side === 'SELL') {
+                if (account.mode === 'paper') {
+                    const closed = await closePaperPosition(account.id, trade.asset, trade.price);
+                    if (closed) {
+                        result.totalSaved++;
+                        result.paperSaved++;
+                        console.log(`[Dashboard] Saved SELL (paper) | ${market.substring(0, 40)} | account=${account.name}`);
+                    }
+                } else {
+                    const closedReal = await closeRealTrade(account.id, trade.asset, trade.price, trade.txHash);
+                    if (closedReal) {
+                        result.totalSaved++;
+                        result.realSaved++;
+                        console.log(`[Dashboard] Saved SELL (real) | ${market.substring(0, 40)} | account=${account.name}`);
+                    }
+                }
+                continue;
+            }
+
+            const inserted = await mirrorCopiedTradeDetailed(account.id, account.mode, {
+                ...trade,
+                marketSlug: trade.marketSlug,
+                timestamp: trade.timestamp,
+                sport: trade.sport,
+                sportTitle: trade.sportTitle,
+                league: trade.league,
+                marketType: trade.marketType,
+            }, market);
+            if (inserted.inserted) {
+                result.totalSaved++;
+                if (account.mode === 'paper') {
+                    result.paperSaved++;
+                } else {
+                    result.realSaved++;
+                    result.liveOrders.push({
                         accountId: account.id,
+                        accountName: account.name,
                         sourceWallet: trade.sourceWallet,
                         asset: trade.asset,
                         conditionId: trade.conditionId,
-                        marketSlug: trade.marketSlug,
-                        market,
-                        outcome: trade.outcome ?? '',
-                        side: 'BUY',
-                        price: trade.price,
-                        tradeSize: trade.size,
-                        txHash: trade.txHash,
+                        orderSizeUsd: inserted.orderSizeUsd,
+                        strictOrderSize: inserted.strictOrderSize ?? true,
+                        maxDailyTradesPerEvent: inserted.maxDailyTradesPerEvent ?? 3,
+                        strategyResult: inserted,
                     });
-                    if (result) {
-                        console.log(`[Dashboard] Saved OPEN paper trade | ${trade.market?.substring(0, 40)} | account=${account.name}`);
-                    } else if (result === null) {
-                        savePendingTrade({
-                            accountId: account.id,
-                            sourceWallet: trade.sourceWallet,
-                            asset: trade.asset,
-                            conditionId: trade.conditionId,
-                            marketSlug: trade.marketSlug,
-                            market,
-                            outcome: trade.outcome ?? '',
-                            side: 'BUY',
-                            price: trade.price,
-                            tradeSize: trade.size,
-                            txHash: trade.txHash,
-                        });
-                    }
-                } else if (trade.side === 'SELL') {
-                    await closePaperPosition(account.id, trade.asset, trade.price);
                 }
-            } else {
-                await recordRealTrade({
+                console.log(`[Dashboard] Saved OPEN | ${market.substring(0, 40)} | account=${account.name}`);
+            } else if (inserted.pending && account.mode === 'paper') {
+                result.paperPending++;
+                savePendingTrade({
                     accountId: account.id,
                     sourceWallet: trade.sourceWallet,
                     asset: trade.asset,
-                    market,
+                    conditionId: trade.conditionId,
                     marketSlug: trade.marketSlug,
+                    market,
                     outcome: trade.outcome ?? '',
-                    side: trade.side,
+                    side: 'BUY',
                     price: trade.price,
                     tradeSize: trade.size,
                     txHash: trade.txHash,
-                    conditionId: trade.conditionId,
-                    eventSlug: trade.eventSlug,
                 });
-                console.log(`[Dashboard] Saved ${trade.side} real trade | ${trade.market?.substring(0, 40)} | account=${account.name}`);
             }
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            console.error(`[TradeEngine] Error processing trade for account ${account.id}: ${msg}`);
+            console.error(`[Dashboard] INSERT FAILED account=${account.name}: ${msg}`);
         }
     }
+
+    return result;
+}
+
+export async function handleIncomingTrade(trade: IncomingTrade): Promise<number> {
+    const result = await handleIncomingTradeDetailed(trade);
+    return result.totalSaved;
 }
 
 export async function handleTradeClose(
@@ -135,8 +159,7 @@ export async function handleTradeClose(
     exitPrice: number,
     txHash?: string
 ): Promise<void> {
-    const accounts = getAccountsForSourceWallet(sourceWallet);
-
+    const accounts = resolveAccountsForCopiedTrade(sourceWallet);
     for (const account of accounts) {
         try {
             if (account.mode === 'paper') {

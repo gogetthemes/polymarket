@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { LayoutDashboard, Users, ArrowLeftRight, Sliders, FlaskConical, Activity, Wifi, WifiOff, Database, Globe } from 'lucide-react';
+import { LayoutDashboard, Users, ArrowLeftRight, Sliders, FlaskConical, Activity, Wifi, WifiOff, Database, Globe, Settings } from 'lucide-react';
 import { useWebSocket } from '../lib/websocket';
 import { api } from '../lib/api';
 
@@ -12,6 +12,7 @@ const NAV = [
     { href: '/trades',    label: 'Trades',          icon: ArrowLeftRight },
     { href: '/strategy',  label: 'Strategy',        icon: Sliders },
     { href: '/paper',     label: 'Paper Trading',   icon: FlaskConical },
+    { href: '/settings',  label: 'Bot Settings',    icon: Settings },
 ];
 
 type ConnStatus = { ok: boolean; error: string | null; latency_ms?: number | null } | null;

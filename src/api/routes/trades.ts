@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import db from '../../db/database';
+import { TRADE_REALIZED_PNL_EXPR, TRADE_PNL_JOIN } from '../../db/trade-queries';
 import type { Trade } from '../../db/types';
 
 const router = Router();
@@ -22,13 +23,9 @@ router.get('/', (req: Request, res: Response) => {
     } = req.query as Record<string, string>;
 
     let query = `
-        SELECT t.*, p.realized_pnl
+        SELECT t.*, ${TRADE_REALIZED_PNL_EXPR} AS realized_pnl
         FROM trades t
-        LEFT JOIN (
-            SELECT trade_id, realized_pnl, MAX(timestamp) as max_ts
-            FROM pnl_history
-            GROUP BY trade_id
-        ) p ON p.trade_id = t.id
+        ${TRADE_PNL_JOIN}
         WHERE 1=1
     `;
     const params: (string | number)[] = [];
@@ -56,8 +53,10 @@ router.get('/stats/summary', (_req: Request, res: Response) => {
     const summary = db.prepare(`
         SELECT
             COUNT(*) as total_trades,
-            SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) as open_trades,
-            SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END) as closed_trades,
+            SUM(CASE WHEN status IN ('OPEN', 'RECEIVED', 'EXECUTED') THEN 1 ELSE 0 END) as open_trades,
+            SUM(CASE WHEN status IN ('CLOSED', 'WIN', 'LOSS', 'DRAW') THEN 1 ELSE 0 END) as closed_trades,
+            SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) as win_trades,
+            SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) as loss_trades,
             SUM(CASE WHEN mode = 'real' THEN 1 ELSE 0 END) as real_trades,
             SUM(CASE WHEN mode = 'paper' THEN 1 ELSE 0 END) as paper_trades,
             SUM(CASE WHEN side = 'BUY' THEN 1 ELSE 0 END) as buy_trades,
@@ -71,11 +70,11 @@ router.get('/stats/top-markets', (req: Request, res: Response) => {
     const { account_id, limit = '10' } = req.query as Record<string, string>;
     let query = `
         SELECT
-            market,
+            t.market as market,
             COUNT(*) as trade_count,
-            SUM(p.realized_pnl) as total_pnl
+            SUM(COALESCE(${TRADE_REALIZED_PNL_EXPR}, 0)) as total_pnl
         FROM trades t
-        LEFT JOIN pnl_history p ON p.trade_id = t.id
+        ${TRADE_PNL_JOIN}
         WHERE t.market != ''
     `;
     const params: (string | number)[] = [];
@@ -89,9 +88,9 @@ router.get('/stats/top-markets', (req: Request, res: Response) => {
 
 router.get('/:id', (req: Request, res: Response) => {
     const trade = db.prepare(`
-        SELECT t.*, p.realized_pnl
+        SELECT t.*, ${TRADE_REALIZED_PNL_EXPR} AS realized_pnl
         FROM trades t
-        LEFT JOIN pnl_history p ON p.trade_id = t.id
+        ${TRADE_PNL_JOIN}
         WHERE t.id = ?
     `).get(req.params.id as string) as (Trade & { realized_pnl?: number }) | undefined;
 

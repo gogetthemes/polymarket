@@ -20,7 +20,7 @@ import { BigNumber } from "@ethersproject/bignumber";
 import { formatEther } from "@ethersproject/units";
 import { hexZeroPad } from "@ethersproject/bytes";
 import { Chain, getContractConfig } from "@polymarket/clob-client-v2";
-import { writeFileSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync } from "fs";
 import { getAllHoldings, TokenHoldings } from "../utils/holdings";
 import { env, getRpcUrl } from "../config/env";
 
@@ -302,9 +302,10 @@ async function main() {
     
     // Save wallet holdings to a file for reference (optional)
     if (Object.keys(walletHoldings).length > 0) {
-        const walletHoldingsFile = resolve(process.cwd(), "src/data/wallet-holdings-sync.json");
+        if (!existsSync(env.DATA_DIR)) mkdirSync(env.DATA_DIR, { recursive: true });
+        const walletHoldingsFile = resolve(env.DATA_DIR, "wallet-holdings-sync.json");
         writeFileSync(walletHoldingsFile, JSON.stringify(walletHoldings, null, 2));
-        console.log(`\n💾 Wallet holdings saved to: src/data/wallet-holdings-sync.json`);
+        console.log(`\n💾 Wallet holdings saved to: ${walletHoldingsFile}`);
         console.log("   (This is for reference - token-holding.json remains unchanged)");
     }
     
@@ -320,4 +321,3 @@ main().catch((error) => {
     console.log("Fatal error:", error);
     process.exit(1);
 });
-

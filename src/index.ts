@@ -21,10 +21,10 @@ import {
     refreshCachedAvailableUsdc,
     loadProcessedTrades,
     getTargetWallets,
-    getWalletOrderSize,
+    reloadWalletsFromDashboard,
 } from "./copy-trade/core";
 import type { TradeForProcess } from "./copy-trade/core";
-import { ensureDashboardAccounts, getAllAccounts } from "./services/wallet-service";
+import { getAllAccounts, isSourceWalletWatched } from "./services/wallet-service";
 import { DB_PATH } from "./db/database";
 
 import fs from "fs";
@@ -33,11 +33,11 @@ import fs from "fs";
 async function main() {
     logger.info("Starting Polymarket Copy Trade (WebSocket)");
     const enableCopyTrading = env.ENABLE_COPY_TRADING;
+    reloadWalletsFromDashboard();
     const targetCount = getTargetWallets().length;
-    const WALLET_ORDER_SIZE = getWalletOrderSize();
 
     if (enableCopyTrading && targetCount === 0) {
-        console.log("No target wallets in src/config/config.json");
+        console.log("No target wallets — add accounts with «Target Wallets» in the dashboard.");
         process.exit(1);
     }
 
@@ -45,20 +45,15 @@ async function main() {
     console.log(dryRun ? "Starting WebSocket copy-trade bot (DRY RUN – no orders placed)..." : "Starting WebSocket copy-trade bot (LIVE – orders enabled)...");
     if (dryRun) console.log("⚠️  DRY_RUN=true: Only logging. Set DRY_RUN=false in .env to place real orders.");
     console.log(
-        `  Order: ${env.ORDER_SIZE_IN_TOKENS ? "token amount" : `fixed ${POLYMARKET_COLLATERAL_SHORT} (config.json)`} | ` +
+        `  Order: ${env.ORDER_SIZE_IN_TOKENS ? "token amount" : `fixed ${POLYMARKET_COLLATERAL_SHORT} (strategy default)`} | ` +
             `Wallets: ${targetCount} | Telegram: ${env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID ? "on" : "off"}`
     );
 
     loadProcessedTrades();
 
     const TARGET_WALLETS = getTargetWallets();
-    const seeded = ensureDashboardAccounts(TARGET_WALLETS, {
-        mode: env.DRY_RUN ? 'paper' : 'real',
-        initial_balance: env.DRY_RUN ? 1000 : 0,
-    });
     console.log(`📊 Dashboard DB: ${DB_PATH}`);
-    if (seeded > 0) console.log(`📊 Dashboard: created ${seeded} account(s) for config wallets`);
-    else console.log(`📊 Dashboard: ${getAllAccounts().length} account(s) ready`);
+    console.log(`📊 ${getAllAccounts().length} account(s), polling ${TARGET_WALLETS.length} target wallet(s)`);
 
     let clobClient: Awaited<ReturnType<typeof getClobClient>> | null = null;
     if (enableCopyTrading) {
@@ -93,7 +88,8 @@ async function main() {
     
         const wallet = payload.proxyWallet?.toLowerCase();
     
-        if (!wallet || !(wallet in WALLET_ORDER_SIZE) || WALLET_ORDER_SIZE[wallet] <= 0) return;
+        reloadWalletsFromDashboard();
+        if (!wallet || !isSourceWalletWatched(wallet)) return;
     
         // ✅ ДОБАВЛЕНО: лог всех трейдов в файл
         fs.appendFileSync(

@@ -20,9 +20,9 @@ import { getAllHoldings, clearMarketHoldings } from "./utils/holdings";
 import logger from "./logger";
 import { env } from "./config/env";
 
-const HOLDINGS_FILE = resolve(process.cwd(), "src/data/token-holding.json");
+const HOLDINGS_FILE = resolve(env.DATA_DIR, "token-holding.json");
 const REDEEM_INTERVAL = 160 * 1000; // 200 seconds
-const LOG_DIR = resolve(process.cwd(), "log");
+const LOG_DIR = env.LOG_DIR;
 const REDEEM_LOG_FILE = resolve(LOG_DIR, "holdings-redeem.log");
 
 function redeemLog(line: string): void {
@@ -54,7 +54,7 @@ async function checkAndRedeemPositions(): Promise<void> {
     
     if (marketIds.length === 0) {
         console.log("📭 No open positions to check");
-        console.log("   (No markets in src/data/token-holding.json)");
+        console.log(`   (No markets in ${HOLDINGS_FILE})`);
         console.log("═".repeat(70) + "\n");
         return;
     }
@@ -103,7 +103,7 @@ async function checkAndRedeemPositions(): Promise<void> {
                 totalRedeemed++;
                 
                 console.log(`   ✅ REDEEMED SUCCESSFULLY!`);
-                console.log(`   💰 Cleared from holdings (src/data/token-holding.json)`);
+                console.log(`   💰 Cleared from holdings (${HOLDINGS_FILE})`);
                 
             } catch (redeemError) {
                 failedCount++;
@@ -180,7 +180,7 @@ async function main() {
     console.log("\n" + "═".repeat(70));
     console.log("CONFIGURATION");
     console.log("═".repeat(70));
-    console.log(`Holdings File: src/data/token-holding.json`);
+    console.log(`Holdings File: ${HOLDINGS_FILE}`);
     console.log(`Check Interval: ${REDEEM_INTERVAL / 1000} seconds (${(REDEEM_INTERVAL / 60000).toFixed(1)} minutes)`);
     console.log(`Proxy Wallet: ${env.PROXY_WALLET_ADDRESS}`);
     console.log("═".repeat(70) + "\n");
@@ -238,4 +238,3 @@ main().catch((error) => {
     console.log("═".repeat(70));
     process.exit(1);
 });
-

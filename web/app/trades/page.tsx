@@ -11,6 +11,7 @@ interface DashboardStatus {
     trade_count: number;
     pending_count?: number;
     account_count: number;
+    copytrade_active?: boolean;
     accounts?: Array<{ name: string; mode: string; is_active: boolean; source_wallets: string[] }>;
     config_wallets?: string[];
     trades_by_status: Array<{ status: string; count: number }>;
@@ -58,7 +59,8 @@ export default function TradesPage() {
 
     useEffect(() => { void load(); }, [load]);
 
-    const openTrades = trades.filter(t => t.status === 'OPEN').length;
+    const openTrades = trades.filter(t => t.status === 'OPEN' || t.status === 'RECEIVED' || t.status === 'EXECUTED').length;
+    const closedTrades = trades.filter(t => ['CLOSED', 'WIN', 'LOSS', 'DRAW'].includes(t.status)).length;
     const totalPnl = trades.reduce((s, t) => s + (t.realized_pnl ?? 0), 0);
 
     const dbEmpty = dbStatus && dbStatus.trade_count === 0 && (dbStatus.pending_count ?? 0) === 0;
@@ -77,7 +79,7 @@ export default function TradesPage() {
                 <div>
                     <h1 className="text-xl font-bold text-text-primary">Trades</h1>
                     <p className="text-sm text-text-muted">
-                        {loading ? 'Loading...' : `${trades.length} shown · ${openTrades} open`}
+                        {loading ? 'Loading...' : `${trades.length} shown · ${openTrades} open · ${closedTrades} closed`}
                         {dbStatus ? ` · DB: ${dbStatus.trade_count} total` : ''}
                     </p>
                 </div>
@@ -99,12 +101,16 @@ export default function TradesPage() {
 
             {uiEmpty && dbEmpty && (
                 <div className="card border-accent-yellow/40 bg-yellow-950/10">
-                    <p className="text-sm font-medium text-accent-yellow">Terminal shows copies, but database is empty</p>
+                    <p className="text-sm font-medium text-accent-yellow">
+                        {dbStatus?.copytrade_active === false
+                            ? 'Copytrade bot is not running'
+                            : 'Terminal shows copies, but database is empty'}
+                    </p>
                     {dbStatus?.hint && <p className="text-xs text-text-muted mt-2">{dbStatus.hint}</p>}
                     <ul className="text-xs text-text-muted mt-2 space-y-1 list-disc list-inside">
                         <li>Restart <code>npm run dashboard</code> and <code>npm run copytrade</code> from the same folder</li>
-                        <li>Bot log must show <code>[Dashboard] Saved OPEN...</code> — not only <code>Copied: N</code></li>
-                        <li>Accounts → Source wallets = addresses in <code>config.json</code></li>
+                        <li>Bot log must show <code>[Dashboard] Saved OPEN</code> — if you see <code>NOT written to DB</code>, restart with latest code</li>
+                        <li>Run <code>npm run copytrade</code> from the same folder as the DB path above</li>
                     </ul>
                     {dbStatus?.database_path && (
                         <p className="text-xs font-mono text-text-muted mt-3 break-all">DB: {dbStatus.database_path}</p>

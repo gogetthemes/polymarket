@@ -1,5 +1,6 @@
 import db from '../db/database';
 import { v4 as uuidv4 } from 'uuid';
+import { TRADE_PNL_JOIN, TRADE_REALIZED_PNL_EXPR } from '../db/trade-queries';
 import type { AccountStats, DailyPnl, OverallStats, Trade } from '../db/types';
 
 export function recordPnl(
@@ -26,7 +27,7 @@ export function calculateRoi(pnl: number, investedCapital: number): number {
 }
 
 export function getAccountStats(accountId: string): AccountStats {
-    const trades = db.prepare(
+    const closedTrades = db.prepare(
         "SELECT * FROM trades WHERE account_id = ? AND status IN ('CLOSED', 'WIN', 'LOSS', 'DRAW')"
     ).all(accountId) as Trade[];
 
@@ -35,7 +36,7 @@ export function getAccountStats(accountId: string): AccountStats {
     let realizedPnl = 0;
     let investedCapital = 0;
 
-    for (const trade of trades) {
+    for (const trade of closedTrades) {
         const exitPrice = trade.exit_price ?? 0;
         const pnl = calculateTradePnl(trade, exitPrice);
         realizedPnl += pnl;
@@ -50,19 +51,27 @@ export function getAccountStats(accountId: string): AccountStats {
 
     let unrealizedPnl = 0;
     for (const trade of openTrades) {
-        // Unrealized PnL uses entry price as current price proxy (neutral = 0)
-        // until a live price feed updates the position via closePaperPosition()
         unrealizedPnl += calculateTradePnl(trade, trade.exit_price ?? trade.price);
     }
 
-    const totalTrades = trades.length;
-    const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
+    const coefRow = db.prepare(`
+        SELECT AVG(COALESCE(entry_coefficient, CASE WHEN price > 0 THEN 1.0/price END)) as avg_coef
+        FROM trades WHERE account_id = ? AND side = 'BUY'
+    `).get(accountId) as { avg_coef: number | null };
+
+    const totalRow = db.prepare('SELECT COUNT(*) as c FROM trades WHERE account_id = ?').get(accountId) as { c: number };
+    const totalTrades = totalRow.c ?? 0;
+    const closedCount = closedTrades.length;
+    const openCount = openTrades.length;
+    const winRate = closedCount > 0 ? (winningTrades / closedCount) * 100 : 0;
     const totalPnl = realizedPnl + unrealizedPnl;
     const roi = calculateRoi(totalPnl, investedCapital);
 
     return {
         account_id: accountId,
         total_trades: totalTrades,
+        open_trades: openCount,
+        closed_trades: closedCount,
         winning_trades: winningTrades,
         losing_trades: losingTrades,
         win_rate: Math.round(winRate * 100) / 100,
@@ -71,6 +80,7 @@ export function getAccountStats(accountId: string): AccountStats {
         unrealized_pnl: Math.round(unrealizedPnl * 10000) / 10000,
         roi: Math.round(roi * 100) / 100,
         invested_capital: Math.round(investedCapital * 10000) / 10000,
+        avg_entry_coefficient: coefRow.avg_coef != null ? Math.round(coefRow.avg_coef * 100) / 100 : null,
     };
 }
 
@@ -82,6 +92,11 @@ export function getDailyPnl(accountId: string, days = 30): DailyPnl[] {
             SUM(unrealized_pnl) as unrealized_pnl,
             SUM(realized_pnl + unrealized_pnl) as total_pnl
         FROM pnl_history
+        JOIN (
+            SELECT trade_id, MAX(rowid) AS max_rowid
+            FROM pnl_history
+            GROUP BY trade_id
+        ) latest ON latest.max_rowid = pnl_history.rowid
         WHERE account_id = ?
           AND timestamp >= DATE('now', '-' || ? || ' days')
         GROUP BY DATE(timestamp)
@@ -99,6 +114,11 @@ export function getWeeklyPnl(accountId: string): DailyPnl[] {
             SUM(unrealized_pnl) as unrealized_pnl,
             SUM(realized_pnl + unrealized_pnl) as total_pnl
         FROM pnl_history
+        JOIN (
+            SELECT trade_id, MAX(rowid) AS max_rowid
+            FROM pnl_history
+            GROUP BY trade_id
+        ) latest ON latest.max_rowid = pnl_history.rowid
         WHERE account_id = ?
           AND timestamp >= DATE('now', '-90 days')
         GROUP BY STRFTIME('%Y-W%W', timestamp)
@@ -116,6 +136,11 @@ export function getMonthlyPnl(accountId: string): DailyPnl[] {
             SUM(unrealized_pnl) as unrealized_pnl,
             SUM(realized_pnl + unrealized_pnl) as total_pnl
         FROM pnl_history
+        JOIN (
+            SELECT trade_id, MAX(rowid) AS max_rowid
+            FROM pnl_history
+            GROUP BY trade_id
+        ) latest ON latest.max_rowid = pnl_history.rowid
         WHERE account_id = ?
         GROUP BY STRFTIME('%Y-%m', timestamp)
         ORDER BY date ASC
@@ -128,11 +153,11 @@ export function getPnlBySourceWallet(accountId: string): Array<{ source_wallet: 
     return db.prepare(`
         SELECT
             t.source_wallet,
-            SUM(p.realized_pnl + p.unrealized_pnl) as total_pnl,
+            SUM(COALESCE(${TRADE_REALIZED_PNL_EXPR}, 0) + COALESCE(p.unrealized_pnl, 0)) as total_pnl,
             COUNT(DISTINCT t.id) as trade_count
-        FROM pnl_history p
-        JOIN trades t ON p.trade_id = t.id
-        WHERE p.account_id = ?
+        FROM trades t
+        ${TRADE_PNL_JOIN}
+        WHERE t.account_id = ?
         GROUP BY t.source_wallet
         ORDER BY total_pnl DESC
     `).all(accountId) as Array<{ source_wallet: string; total_pnl: number; trade_count: number }>;
@@ -153,23 +178,32 @@ export function getOverallStats(): OverallStats {
         if (acc.is_active) activeAccounts++;
     }
 
-    const pnlRow = db.prepare(
-        'SELECT SUM(realized_pnl + unrealized_pnl) as total FROM pnl_history'
-    ).get() as { total: number | null };
+    const pnlRow = db.prepare(`
+        SELECT SUM(COALESCE(${TRADE_REALIZED_PNL_EXPR}, 0) + COALESCE(p.unrealized_pnl, 0)) as total
+        FROM trades t
+        ${TRADE_PNL_JOIN}
+    `).get() as { total: number | null };
 
     const tradeStats = db.prepare(`
         SELECT
             COUNT(*) as total,
             SUM(CASE WHEN status IN ('OPEN', 'RECEIVED', 'EXECUTED') THEN 1 ELSE 0 END) as open_count,
+            SUM(CASE WHEN status IN ('CLOSED', 'WIN', 'LOSS', 'DRAW') THEN 1 ELSE 0 END) as closed_count,
             SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) as win_count,
             SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) as loss_count,
             SUM(CASE WHEN status = 'DRAW' THEN 1 ELSE 0 END) as draw_count
         FROM trades
-    `).get() as { total: number; open_count: number; win_count: number; loss_count: number; draw_count: number };
+    `).get() as {
+        total: number; open_count: number; closed_count: number;
+        win_count: number; loss_count: number; draw_count: number;
+    };
 
-    const closedTrades = db.prepare(
-        "SELECT t.*, p.realized_pnl FROM trades t LEFT JOIN (SELECT trade_id, realized_pnl, MAX(timestamp) as max_ts FROM pnl_history GROUP BY trade_id) p ON p.trade_id = t.id WHERE t.status IN ('CLOSED', 'WIN', 'LOSS', 'DRAW')"
-    ).all() as Array<{ realized_pnl: number; status: string }>;
+    const closedTrades = db.prepare(`
+        SELECT t.status, ${TRADE_REALIZED_PNL_EXPR} AS realized_pnl
+        FROM trades t
+        ${TRADE_PNL_JOIN}
+        WHERE t.status IN ('CLOSED', 'WIN', 'LOSS', 'DRAW')
+    `).all() as Array<{ realized_pnl: number | null; status: string }>;
 
     const winners = closedTrades.filter(t => t.status === 'WIN' || (t.status === 'CLOSED' && (t.realized_pnl ?? 0) > 0)).length;
     const winRate = closedTrades.length > 0 ? (winners / closedTrades.length) * 100 : 0;
@@ -183,6 +217,7 @@ export function getOverallStats(): OverallStats {
         win_rate: Math.round(winRate * 100) / 100,
         total_trades: tradeStats.total ?? 0,
         open_trades: tradeStats.open_count ?? 0,
+        closed_trades: tradeStats.closed_count ?? 0,
         win_trades: tradeStats.win_count ?? 0,
         loss_trades: tradeStats.loss_count ?? 0,
         draw_trades: tradeStats.draw_count ?? 0,

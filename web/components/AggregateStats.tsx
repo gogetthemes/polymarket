@@ -8,6 +8,7 @@ interface AggregateStats {
     total_trades: number;
     total_volume: number;
     open_trades: number;
+    closed_trades?: number;
     win_trades: number;
     loss_trades: number;
     draw_trades: number;
@@ -25,7 +26,7 @@ export default function AggregateStats({ stats }: AggregateStatsProps) {
         return (
             <div className="card">
                 <h2 className="text-sm font-semibold text-text-primary mb-4">All Accounts Aggregate</h2>
-                <div className="text-center py-8 text-text-muted text-sm">Loading...</div>
+                <p className="text-center py-8 text-text-muted text-sm">No aggregate data</p>
             </div>
         );
     }
@@ -63,10 +64,14 @@ export default function AggregateStats({ stats }: AggregateStatsProps) {
                     </p>
                 </div>
             </div>
-            <div className="mt-4 pt-4 border-t border-border/50 grid grid-cols-4 gap-4 text-center">
+            <div className="mt-4 pt-4 border-t border-border/50 grid grid-cols-5 gap-4 text-center">
                 <div>
                     <p className="text-lg font-bold text-accent-yellow">{stats.open_trades}</p>
                     <p className="text-xs text-text-muted">Open</p>
+                </div>
+                <div>
+                    <p className="text-lg font-bold text-text-primary">{stats.closed_trades ?? 0}</p>
+                    <p className="text-xs text-text-muted">Closed</p>
                 </div>
                 <div>
                     <p className="text-lg font-bold text-accent-green">{stats.win_trades}</p>

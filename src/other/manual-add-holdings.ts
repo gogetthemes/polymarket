@@ -6,6 +6,7 @@
  */
 
 import { addHoldings, getAllHoldings, loadHoldings } from "../utils/holdings";
+import { env } from "../config/env";
 
 // Example usage:
 // npm run manual-add-holdings
@@ -104,7 +105,7 @@ const MANUAL_HOLDINGS = [
     console.log(`   Added: ${added} holding(s)`);
     console.log(`   Updated: ${updated} holding(s)`);
     console.log(`   Total holdings: ${finalCount} token(s) across ${Object.keys(final).length} market(s)`);
-    console.log(`\n📁 File: src/data/token-holding.json`);
+    console.log(`\n📁 File: ${env.DATA_DIR}\\token-holding.json`);
     
     // Show summary
     if (Object.keys(final).length > 0) {
@@ -122,4 +123,3 @@ main().catch((error) => {
     console.log("Fatal error:", error);
     process.exit(1);
 });
-

@@ -8,8 +8,8 @@ const GAMMA_API = 'https://gamma-api.polymarket.com';
 /** How often to check for market resolution (default 30s) */
 const DEFAULT_SETTLEMENT_INTERVAL_MS = 30000;
 
-/** Don't re-query the same conditionId within this window (default 2min) */
-const MARKET_REFRESH_COOLDOWN_MS = 120000;
+/** Don't re-query unresolved markets too often (default 45s) */
+const MARKET_REFRESH_COOLDOWN_MS = 45000;
 
 /** In-memory cooldown tracker: conditionId -> lastCheckTimestamp */
 const marketCooldowns = new Map<string, number>();
@@ -27,6 +27,8 @@ interface GammaToken {
 interface GammaMarket {
     conditionId: string;
     slug?: string;
+    category?: string | null;
+    tags?: string[];
     closed: boolean;
     resolved: boolean;
     resolutionTime?: string;
@@ -35,6 +37,9 @@ interface GammaMarket {
     outcomePrices?: string | string[];
     outcomes?: string | string[];
     endDate?: string;
+    gameStartTime?: string | null;
+    live?: boolean | null;
+    sportsMarketType?: string | null;
 }
 
 interface GammaMarketRaw {
@@ -44,6 +49,14 @@ interface GammaMarketRaw {
     closed?: boolean;
     resolved?: boolean;
     resolutionTime?: string;
+    gameStartTime?: string;
+    live?: boolean;
+    sportsMarketType?: string;
+    category?: string;
+    subcategory?: string;
+    tags?: unknown;
+    events?: unknown;
+    series?: unknown;
     is_50_50_outcome?: boolean;
     tokens?: Array<{ token_id?: string; tokenId?: string; outcome?: string; winner?: boolean; price?: number }>;
     outcomePrices?: string | string[];
@@ -51,6 +64,51 @@ interface GammaMarketRaw {
     endDate?: string;
     clobTokenIds?: string | string[];
     id?: number;
+}
+
+function addCategoryValue(values: Set<string>, value: unknown): void {
+    if (typeof value === 'string' && value.trim()) values.add(value.trim());
+    else if (typeof value === 'number' && Number.isFinite(value)) values.add(String(value));
+}
+
+function collectTagValues(values: Set<string>, raw: unknown): void {
+    if (!raw) return;
+    if (typeof raw === 'string') {
+        try {
+            collectTagValues(values, JSON.parse(raw));
+            return;
+        } catch {
+            addCategoryValue(values, raw);
+            return;
+        }
+    }
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+        if (!item) continue;
+        if (typeof item === 'string' || typeof item === 'number') {
+            addCategoryValue(values, item);
+            continue;
+        }
+        if (typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        addCategoryValue(values, obj.label);
+        addCategoryValue(values, obj.slug);
+        addCategoryValue(values, obj.title);
+        addCategoryValue(values, obj.category);
+        addCategoryValue(values, obj.subcategory);
+        collectTagValues(values, obj.tags);
+        collectTagValues(values, obj.categories);
+    }
+}
+
+function collectMarketTags(raw: GammaMarketRaw): string[] {
+    const values = new Set<string>();
+    addCategoryValue(values, raw.category);
+    addCategoryValue(values, raw.subcategory);
+    collectTagValues(values, raw.tags);
+    collectTagValues(values, raw.events);
+    collectTagValues(values, raw.series);
+    return Array.from(values);
 }
 
 function parseJsonArray(value: unknown): string[] {
@@ -136,6 +194,8 @@ function normalizeGammaMarket(raw: GammaMarketRaw): GammaMarket {
     return {
         conditionId,
         slug: raw.slug,
+        category: raw.category ?? null,
+        tags: collectMarketTags(raw),
         closed,
         resolved,
         resolutionTime: raw.resolutionTime,
@@ -144,6 +204,9 @@ function normalizeGammaMarket(raw: GammaMarketRaw): GammaMarket {
         outcomePrices: raw.outcomePrices,
         outcomes: raw.outcomes,
         endDate: raw.endDate,
+        gameStartTime: raw.gameStartTime ?? null,
+        live: raw.live ?? null,
+        sportsMarketType: raw.sportsMarketType ?? null,
     };
 }
 
@@ -283,105 +346,146 @@ function isMarketResolved(market: GammaMarket): boolean {
     return prices.some(p => p >= 0.99) || prices.every(p => Math.abs(p - 0.5) < 0.06);
 }
 
-export async function resolveOpenTrades(): Promise<void> {
+async function fetchMarketByTokenId(asset: string, slug?: string): Promise<GammaMarket | null> {
+    if (slug) {
+        const data = await fetchJson(`${GAMMA_API}/markets/slug/${encodeURIComponent(slug)}`);
+        if (data && typeof data === 'object' && !('error' in (data as object))) {
+            return normalizeGammaMarket(data as GammaMarketRaw);
+        }
+    }
+    const data = await fetchJson(
+        `${GAMMA_API}/markets?clob_token_ids[]=${encodeURIComponent(asset)}&limit=20`
+    );
+    if (Array.isArray(data) && data.length > 0) {
+        return normalizeGammaMarket(data[0] as GammaMarketRaw);
+    }
+    return null;
+}
+
+function settleTradesForMarket(trades: Trade[], market: GammaMarket): void {
+    for (const trade of trades) {
+        const { status: newStatus, payout } = resolveTradePayout(trade, market);
+
+        if (newStatus === 'OPEN') continue;
+
+        const pnl = (payout - trade.price) * trade.size;
+        const now = new Date().toISOString();
+
+        db.prepare(
+            "UPDATE trades SET status = ?, exit_time = ?, exit_price = ?, end_date = ? WHERE id = ?"
+        ).run(newStatus, market.resolutionTime ?? now, payout, market.endDate ?? null, trade.id);
+
+        const totalReturn = trade.size * payout;
+
+        if (trade.mode === 'paper' && totalReturn !== 0) {
+            db.prepare('UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?')
+                .run(totalReturn, trade.account_id);
+        }
+
+        recordPnl(trade.account_id, trade.id, pnl, 0);
+
+        emitEvent({
+            type: 'POSITION_CLOSED',
+            timestamp: now,
+            data: {
+                tradeId: trade.id,
+                accountId: trade.account_id,
+                asset: trade.asset,
+                exitPrice: payout,
+                pnl,
+                status: newStatus,
+                mode: trade.mode,
+            },
+        });
+
+        emitEvent({ type: 'PNL_UPDATED', timestamp: now, data: { accountId: trade.account_id, realized_pnl: pnl } });
+        emitEvent({ type: 'BALANCE_UPDATED', timestamp: now, data: { accountId: trade.account_id } });
+
+        console.log(`[Resolver] ${newStatus} | ${trade.market?.substring(0, 30)} | payout=${payout} | PnL: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(4)}`);
+    }
+}
+
+export async function resolveOpenTrades(): Promise<{ settled: number; stillOpen: number }> {
     const openTrades = db.prepare(
         "SELECT * FROM trades WHERE status = 'OPEN' ORDER BY entry_time ASC"
     ).all() as Trade[];
 
     if (openTrades.length === 0) {
         console.log('[Resolver] No open trades to check');
-        return;
+        return { settled: 0, stillOpen: 0 };
     }
 
-    console.log(`[Resolver] Checking ${openTrades.length} open trades...`);
+    const openBefore = openTrades.length;
+    console.log(`[Resolver] Checking ${openBefore} open trades...`);
 
     const byCondition = new Map<string, Trade[]>();
-    let skippedNoCondition = 0;
+    const byAsset = new Map<string, Trade[]>();
     for (const trade of openTrades) {
         const key = trade.condition_id;
-        if (!key) {
-            skippedNoCondition++;
-            console.log(`[Resolver] Trade missing condition_id: ${trade.market} (asset: ${trade.asset})`);
-            continue;
+        if (key) {
+            if (!byCondition.has(key)) byCondition.set(key, []);
+            byCondition.get(key)!.push(trade);
+        } else if (trade.asset) {
+            if (!byAsset.has(trade.asset)) byAsset.set(trade.asset, []);
+            byAsset.get(trade.asset)!.push(trade);
+        } else {
+            console.log(`[Resolver] Trade missing condition_id and asset: ${trade.market}`);
         }
-        if (!byCondition.has(key)) byCondition.set(key, []);
-        byCondition.get(key)!.push(trade);
     }
 
-    if (skippedNoCondition > 0) {
-        console.log(`[Resolver] ${skippedNoCondition} open trades missing condition_id (cannot resolve)`);
+    if (byAsset.size > 0) {
+        console.log(`[Resolver] ${byAsset.size} asset groups without condition_id`);
     }
 
-    console.log(`[Resolver] Processing ${byCondition.size} unique condition_ids`);
+    console.log(`[Resolver] Processing ${byCondition.size} condition_ids, ${byAsset.size} asset-only groups`);
 
     for (const [conditionId, trades] of byCondition) {
         if (isOnCooldown(conditionId)) {
-            console.log(`[Resolver] conditionId ${conditionId} on cooldown, skipping`);
             continue;
         }
 
         const slug = trades.find(t => t.market_slug)?.market_slug;
         const sampleTokenId = trades.find(t => t.asset)?.asset;
 
-        console.log(`[Resolver] Fetching market for conditionId: ${conditionId}${slug ? ` slug=${slug}` : ''}`);
         const market = await fetchMarket(conditionId, { slug, sampleTokenId });
         if (!market) continue;
 
-        setCooldown(conditionId);
-
-        console.log(`[Resolver] Market: closed=${market.closed}, resolved=${market.resolved}, is_50_50=${market.is_50_50_outcome ?? false}, tokens=${market.tokens?.length ?? 0}`);
-
         if (!isMarketResolved(market)) {
-            console.log(`[Resolver] Market not resolved yet, skipping ${trades.length} trades`);
+            setCooldown(conditionId);
             continue;
         }
 
-        console.log(`[Resolver] Market resolved, processing ${trades.length} trades`);
+        console.log(`[Resolver] Settling ${trades.length} trade(s) for conditionId ${conditionId.substring(0, 12)}...`);
+        settleTradesForMarket(trades, market);
 
-        for (const trade of trades) {
-            const { status: newStatus, payout } = resolveTradePayout(trade, market);
+        await new Promise(r => setTimeout(r, 150));
+    }
 
-            if (newStatus === 'OPEN') continue;
+    for (const [asset, trades] of byAsset) {
+        const cooldownKey = `asset:${asset}`;
+        if (isOnCooldown(cooldownKey)) continue;
 
-            const pnl = (payout - trade.price) * trade.size;
-            const now = new Date().toISOString();
+        const slug = trades.find(t => t.market_slug)?.market_slug;
+        const market = await fetchMarketByTokenId(asset, slug);
+        if (!market) continue;
 
-            db.prepare(
-                "UPDATE trades SET status = ?, exit_time = ?, exit_price = ?, end_date = ? WHERE id = ?"
-            ).run(newStatus, market.resolutionTime ?? now, payout, market.endDate ?? null, trade.id);
-
-            const totalReturn = trade.size * payout;
-            const balanceChange = totalReturn - trade.notional_value;
-
-            if (balanceChange !== 0) {
-                db.prepare('UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?')
-                    .run(balanceChange, trade.account_id);
-            }
-
-            recordPnl(trade.account_id, trade.id, pnl, 0);
-
-            emitEvent({
-                type: 'POSITION_CLOSED',
-                timestamp: now,
-                data: {
-                    tradeId: trade.id,
-                    accountId: trade.account_id,
-                    asset: trade.asset,
-                    exitPrice: payout,
-                    pnl,
-                    status: newStatus,
-                    mode: trade.mode,
-                },
-            });
-
-            emitEvent({ type: 'PNL_UPDATED', timestamp: now, data: { accountId: trade.account_id, realized_pnl: pnl } });
-            emitEvent({ type: 'BALANCE_UPDATED', timestamp: now, data: { accountId: trade.account_id } });
-
-            console.log(`[Resolver] ${newStatus} | ${trade.market?.substring(0, 30)} | payout=${payout} | PnL: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(4)}`);
+        if (!isMarketResolved(market)) {
+            setCooldown(cooldownKey);
+            continue;
         }
 
-        await new Promise(r => setTimeout(r, 200));
+        console.log(`[Resolver] Settling ${trades.length} trade(s) by asset ${asset.substring(0, 12)}...`);
+        settleTradesForMarket(trades, market);
+
+        await new Promise(r => setTimeout(r, 150));
     }
+
+    const stillOpen = (db.prepare("SELECT COUNT(*) as c FROM trades WHERE status = 'OPEN'").get() as { c: number }).c;
+    const settled = Math.max(0, openBefore - stillOpen);
+    if (settled > 0) {
+        console.log(`[Resolver] Settled ${settled} trade(s); ${stillOpen} still OPEN`);
+    }
+    return { settled, stillOpen };
 }
 
 export function startMarketResolver(intervalMs = DEFAULT_SETTLEMENT_INTERVAL_MS): ReturnType<typeof setInterval> {

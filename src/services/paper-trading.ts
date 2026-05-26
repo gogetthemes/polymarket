@@ -1,7 +1,8 @@
 import { v4 as uuidv4 } from 'uuid';
 import db from '../db/database';
 import { recordPnl, calculateTradePnl } from '../core/pnl-engine';
-import { getStrategyForAccount, calculateOrderSize } from '../core/strategy-engine';
+import { priceToCoefficient } from '../core/odds';
+import { resolveStrategyForTrade } from '../core/strategy-engine';
 import { emitEvent } from '../api/websocket-server';
 import type { Account, Trade } from '../db/types';
 
@@ -25,12 +26,11 @@ export async function executePaperTrade(input: PaperTradeInput): Promise<Trade |
 
     if (!account) return null;
 
-    const strategy = getStrategyForAccount(input.accountId);
-    const notionalUsd = input.tradeSize * input.price;
-    const orderSizeUsd = strategy
-        ? calculateOrderSize(strategy.rules, notionalUsd, strategy.default_size)
-        : 1;
+    const resolved = resolveStrategyForTrade(input.accountId, input.tradeSize, input.price);
+    if (resolved.skipped || resolved.orderSizeUsd <= 0) return null;
 
+    const orderSizeUsd = resolved.orderSizeUsd;
+    const entryCoefficient = resolved.coefficient || priceToCoefficient(input.price);
     const tokens = orderSizeUsd / Math.max(input.price, 0.0001);
 
     if (input.side === 'BUY') {
@@ -43,10 +43,10 @@ export async function executePaperTrade(input: PaperTradeInput): Promise<Trade |
         const now = new Date().toISOString();
 
         db.prepare(`
-            INSERT INTO trades (id, account_id, source_wallet, asset, condition_id, market_slug, market, outcome, side, price, size, notional_value, status, entry_time, tx_hash, mode, end_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 'paper', NULL)
+            INSERT INTO trades (id, account_id, source_wallet, asset, condition_id, market_slug, market, outcome, side, price, size, notional_value, entry_coefficient, status, entry_time, tx_hash, mode, end_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 'paper', NULL)
         `).run(tradeId, input.accountId, input.sourceWallet, input.asset, input.conditionId ?? null, input.marketSlug ?? null, input.market, input.outcome,
-            'BUY', input.price, tokens, orderSizeUsd, now, input.txHash ?? null);
+            'BUY', input.price, tokens, orderSizeUsd, entryCoefficient, now, input.txHash ?? null);
 
         db.prepare('UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?')
             .run(orderSizeUsd, input.accountId);
@@ -76,34 +76,42 @@ export async function closePaperPosition(
     asset: string,
     exitPrice: number
 ): Promise<Trade | null> {
-    const openTrade = db.prepare(
-        "SELECT * FROM trades WHERE account_id = ? AND asset = ? AND status = 'OPEN' AND mode = 'paper' LIMIT 1"
-    ).get(accountId, asset) as Trade | undefined;
+    const openTrades = db.prepare(
+        "SELECT * FROM trades WHERE account_id = ? AND asset = ? AND status = 'OPEN' AND mode = 'paper' ORDER BY entry_time ASC"
+    ).all(accountId, asset) as Trade[];
 
-    if (!openTrade) return null;
+    if (openTrades.length === 0) return null;
 
-    const pnl = calculateTradePnl(openTrade, exitPrice);
     const now = new Date().toISOString();
+    let lastClosed: Trade | null = null;
+    let totalPnl = 0;
 
-    db.prepare(
-        "UPDATE trades SET status = 'CLOSED', exit_time = ?, exit_price = ? WHERE id = ?"
-    ).run(now, exitPrice, openTrade.id);
+    for (const openTrade of openTrades) {
+        const pnl = calculateTradePnl(openTrade, exitPrice);
+        totalPnl += pnl;
 
-    db.prepare('UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?')
-        .run(openTrade.notional_value + pnl, accountId);
+        db.prepare(
+            "UPDATE trades SET status = 'CLOSED', exit_time = ?, exit_price = ? WHERE id = ?"
+        ).run(now, exitPrice, openTrade.id);
 
-    recordPnl(accountId, openTrade.id, pnl, 0);
+        db.prepare('UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?')
+            .run(openTrade.notional_value + pnl, accountId);
 
-    emitEvent({
-        type: 'POSITION_CLOSED',
-        timestamp: now,
-        data: { tradeId: openTrade.id, accountId, asset, exitPrice, pnl, mode: 'paper' },
-    });
+        recordPnl(accountId, openTrade.id, pnl, 0);
+
+        emitEvent({
+            type: 'POSITION_CLOSED',
+            timestamp: now,
+            data: { tradeId: openTrade.id, accountId, asset, exitPrice, pnl, mode: 'paper' },
+        });
+
+        lastClosed = db.prepare('SELECT * FROM trades WHERE id = ?').get(openTrade.id) as Trade;
+    }
 
     emitEvent({
         type: 'PNL_UPDATED',
         timestamp: now,
-        data: { accountId, realized_pnl: pnl },
+        data: { accountId, realized_pnl: totalPnl },
     });
 
     emitEvent({
@@ -112,17 +120,18 @@ export async function closePaperPosition(
         data: { accountId },
     });
 
-    console.log(`[Paper] CLOSE | accountId=${accountId} | asset=${asset.substring(0, 14)}... | PnL: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(4)}`);
+    console.log(
+        `[Paper] CLOSE ${openTrades.length} position(s) | accountId=${accountId} | asset=${asset.substring(0, 14)}... | ` +
+        `PnL: ${totalPnl >= 0 ? '+' : ''}$${totalPnl.toFixed(4)}`
+    );
 
-    return db.prepare('SELECT * FROM trades WHERE id = ?').get(openTrade.id) as Trade;
+    return lastClosed;
 }
 
 export function savePendingTrade(input: PaperTradeInput): void {
-    const strategy = getStrategyForAccount(input.accountId);
-    const notionalUsd = input.tradeSize * input.price;
-    const orderSizeUsd = strategy
-        ? calculateOrderSize(strategy.rules, notionalUsd, strategy.default_size)
-        : 1;
+    const resolved = resolveStrategyForTrade(input.accountId, input.tradeSize, input.price);
+    if (resolved.skipped || resolved.orderSizeUsd <= 0) return;
+    const orderSizeUsd = resolved.orderSizeUsd;
     const tokens = orderSizeUsd / Math.max(input.price, 0.0001);
 
     const id = uuidv4();

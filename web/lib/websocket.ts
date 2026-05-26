@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import type { WsEvent } from './types';
 
-const WS_URL = 'ws://localhost:3001/ws';
+const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:3001/ws';
 const RECONNECT_DELAY = 3000;
 
 export function useWebSocket(onEvent?: (event: WsEvent) => void) {

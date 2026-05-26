@@ -6,47 +6,47 @@
 import { resolve } from "path";
 import { writeFileSync, appendFileSync, existsSync, mkdirSync, readFileSync } from "fs";
 import { OrderType, Side, AssetType } from "@polymarket/clob-client-v2";
-import type { ClobClient } from "@polymarket/clob-client-v2";
+import type { ClobClient, TickSize } from "@polymarket/clob-client-v2";
 import { getClobClient } from "../providers/clobclient";
 import { addHoldings, removeHoldings } from "../utils/holdings";
 import { displayWalletBalance, getAvailableBalance, validateSellOrderBalance } from "../utils/balance";
 import { notifyTelegramTargetTrade } from "../utils/telegram";
 import { env, POLYMARKET_COLLATERAL_SHORT } from "../config/env";
-import { startMonitoring as riskManagerStart } from "./risk-manager";
-import { handleIncomingTrade } from "../core/trade-engine";
+import { startMonitoring as riskManagerStart, sellForCopyTarget } from "./risk-manager";
+import { handleIncomingTradeDetailed, type HandleIncomingTradeResult } from "../core/trade-engine";
+import db from "../db/database";
+import {
+    getDistinctSourceWallets,
+    buildWalletOrderSizeMap,
+    isSourceWalletWatched,
+} from "../services/wallet-service";
 
 /** Same project root as database.ts — not process.cwd() (breaks under MAMP/different launch dirs) */
-const PROJECT_ROOT = resolve(__dirname, "../..");
-const CONFIG_PATH = resolve(PROJECT_ROOT, "src/config/config.json");
 let WALLET_ORDER_SIZE: Record<string, number> = {};
 let TARGET_WALLETS: string[] = [];
-if (existsSync(CONFIG_PATH)) {
-    try {
-        const config = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-        if (typeof config === "object" && config !== null) {
-            TARGET_WALLETS = Object.keys(config).filter((k) => typeof config[k] === "number");
-            for (const k of Object.keys(config)) {
-                if (typeof config[k] === "number") WALLET_ORDER_SIZE[k.toLowerCase()] = config[k];
-            }
-        }
-    } catch (_) {}
+
+/** Reload target wallets from dashboard accounts (call each poll). */
+export function reloadWalletsFromDashboard(): string[] {
+    TARGET_WALLETS = getDistinctSourceWallets(true);
+    WALLET_ORDER_SIZE = buildWalletOrderSizeMap();
+    return TARGET_WALLETS;
 }
 
 export function getTargetWallets(): string[] {
+    if (TARGET_WALLETS.length === 0) reloadWalletsFromDashboard();
     return TARGET_WALLETS;
 }
 
 export function getWalletOrderSize(): Record<string, number> {
+    if (Object.keys(WALLET_ORDER_SIZE).length === 0) reloadWalletsFromDashboard();
     return WALLET_ORDER_SIZE;
 }
 
 const ORDER_TYPE = OrderType.FAK;
-const TICK_SIZE = env.TICK_SIZE;
-const NEG_RISK = env.NEG_RISK;
 const ORDER_RETRY_ATTEMPTS = env.ORDER_RETRY_ATTEMPTS;
 const ORDER_RETRY_DELAY_MS = env.ORDER_RETRY_DELAY_MS;
 const BALANCE_REFRESH_MS = 150 * 1000;
-const LOG_DIR = resolve(process.cwd(), "log");
+const LOG_DIR = env.LOG_DIR;
 export const LOG_FILE = resolve(LOG_DIR, "copytrade-api.log");
 const PROCESSED_TRADES_FILE = resolve(LOG_DIR, "processed-trades.json");
 const BOUGHT_TOKEN_IDS_FILE = resolve(LOG_DIR, "bought-token-ids.json");
@@ -70,6 +70,7 @@ export interface PendingBuy {
     conditionId: string;
     sourceWallet: string;
     transactionHash: string;
+    /** Dollar amount selected by the real account strategy. */
     configAmount: number;
     /** 5 or 15 depending on market; used for window boundary. */
     resolutionMinutes: 5 | 15;
@@ -131,6 +132,102 @@ function tokenWalletKey(tokenId: string, sourceWallet?: string): string {
     return sourceWallet ? `${tokenId}:${sourceWallet.toLowerCase()}` : tokenId;
 }
 
+function removeDashboardLiveOrder(liveOrder: HandleIncomingTradeResult["liveOrders"][number] | undefined, reason: string): void {
+    const tradeId = liveOrder?.strategyResult.tradeId;
+    if (!tradeId) return;
+    try {
+        db.prepare("DELETE FROM pnl_history WHERE trade_id = ?").run(tradeId);
+        db.prepare("DELETE FROM trades WHERE id = ?").run(tradeId);
+        logToFile(`DASHBOARD_ROLLBACK: removed unfilled live trade ${tradeId} (${reason})`);
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logToFile(`DASHBOARD_ROLLBACK_FAILED: ${tradeId} ${msg}`);
+    }
+}
+
+function stringifyForLog(value: unknown): string {
+    if (typeof value === "string") return value;
+    try {
+        return JSON.stringify(value);
+    } catch (_) {
+        return String(value);
+    }
+}
+
+function getClobPostError(result: unknown): string | null {
+    if (!result || typeof result !== "object") return null;
+    const response = result as { status?: unknown; success?: unknown; error?: unknown; errorMsg?: unknown; data?: { error?: unknown }; message?: unknown };
+    const error = response.error ?? response.data?.error ?? response.errorMsg ?? response.message;
+    const status = typeof response.status === "number" ? response.status : undefined;
+    if (typeof error === "string" && error.trim() === "") return null;
+    if (error !== undefined && error !== null) {
+        return status ? `HTTP ${status}: ${stringifyForLog(error)}` : stringifyForLog(error);
+    }
+    if (status !== undefined && status >= 400) {
+        return `HTTP ${status}: ${stringifyForLog(result)}`;
+    }
+    if (response.success === false) {
+        return `CLOB order was not accepted: ${stringifyForLog(result)}`;
+    }
+    return null;
+}
+
+function isClobOrderSuccess(response: unknown): boolean {
+    if (!response || typeof response !== "object") return false;
+    const o = response as Record<string, unknown>;
+    if (o.success === true) return true;
+
+    const status = typeof o.status === "string" ? o.status.toLowerCase() : "";
+    if (["filled", "partially_filled", "matched", "match", "live", "delayed"].includes(status)) {
+        return true;
+    }
+
+    const orderId = o.orderID ?? o.orderId ?? o.order_id;
+    if (typeof orderId === "string" && orderId.length > 0 && !o.error && !o.errorMsg) {
+        return true;
+    }
+
+    return !("status" in o) && !("success" in o) && !("error" in o);
+}
+
+function roundUpToTick(price: number, tickSize: string): number {
+    const tick = parseFloat(tickSize);
+    if (!Number.isFinite(tick) || tick <= 0) return price;
+    return Math.ceil(price / tick) * tick;
+}
+
+function roundUpUsdCents(amount: number): number {
+    return Math.ceil((amount + 1e-9) * 100) / 100;
+}
+
+function normalizeClobAmount(value: unknown): number | null {
+    const n = typeof value === "number" ? value : parseFloat(String(value ?? ""));
+    if (!Number.isFinite(n)) return null;
+    return n >= 1e6 ? n / 1e6 : n;
+}
+
+function updateDashboardLiveOrderFill(
+    liveOrder: HandleIncomingTradeResult["liveOrders"][number] | undefined,
+    amountUsdc: number,
+    tokens: number,
+    price: number,
+    reason: string
+): void {
+    const tradeId = liveOrder?.strategyResult.tradeId;
+    if (!tradeId || amountUsdc <= 0 || tokens <= 0 || price <= 0) return;
+    try {
+        db.prepare(`
+            UPDATE trades
+            SET price = ?, size = ?, notional_value = ?, entry_coefficient = ?
+            WHERE id = ?
+        `).run(price, tokens, amountUsdc, 1 / price, tradeId);
+        logToFile(`DASHBOARD_UPDATE: live trade ${tradeId} amount=$${amountUsdc.toFixed(2)} tokens=${tokens.toFixed(4)} price=${price} (${reason})`);
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logToFile(`DASHBOARD_UPDATE_FAILED: ${tradeId} ${msg}`);
+    }
+}
+
 function clampPrice(price: number, tickSize: string): number {
     const t = parseFloat(tickSize);
     return Math.max(t, Math.min(1 - t, price));
@@ -186,6 +283,10 @@ export function convertToTradePayload(item: any): TradeForProcess {
         title: item.title || "",
         transactionHash: item.transactionHash || "",
         sourceWallet: item.sourceWallet || item.proxyWallet || "",
+        sport: item.sport,
+        sportTitle: item.sportTitle,
+        league: item.league,
+        marketType: item.marketType ?? item.market_type,
     };
 }
 
@@ -204,19 +305,14 @@ export interface TradeForProcess {
     title?: string;
     transactionHash: string;
     sourceWallet?: string;
+    sport?: string;
+    sportTitle?: string;
+    league?: string;
+    marketType?: string;
 }
 
 function isProcessed(transactionHash: string, conditionId: string, asset: string): boolean {
     return processedTrades.has(getTradeId(transactionHash, conditionId, asset));
-}
-
-function markTransactionAsSeen(transactionHash: string, conditionId: string, asset: string): void {
-    processedTrades.add(getTradeId(transactionHash, conditionId, asset));
-    if (processedTrades.size > MAX_PROCESSED_TRADES) {
-        const entries = Array.from(processedTrades);
-        processedTrades = new Set(entries.slice(-MAX_PROCESSED_TRADES));
-    }
-    saveProcessedTrades();
 }
 
 function isTokenAlreadyBought(tokenId: string, sourceWallet?: string): boolean {
@@ -380,10 +476,10 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
 
     if (side !== "BUY" && side !== "SELL") return;
     if (side === "SELL") {
-        // Bridge SELL to dashboard DB so paper positions get closed
         if (sourceWallet) {
+            let closeResult: HandleIncomingTradeResult | null = null;
             try {
-                await handleIncomingTrade({
+                closeResult = await handleIncomingTradeDetailed({
                     sourceWallet,
                     asset: tokenId,
                     conditionId,
@@ -396,28 +492,46 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
                     txHash: transactionHash,
                     eventSlug: trade.eventSlug,
                     title: trade.title,
+                    timestamp: trade.timestamp,
+                    sport: trade.sport,
+                    sportTitle: trade.sportTitle,
+                    league: trade.league,
+                    marketType: trade.marketType,
                 });
             } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 console.error(`[Dashboard] Failed to record SELL: ${msg}`);
             }
+            // Live: sell on Polymarket when target sells (same timing as paper dashboard close)
+            if (!env.DRY_RUN && (closeResult?.realSaved ?? 0) > 0) {
+                try {
+                    const client = await getClobClient();
+                    const sold = await sellForCopyTarget(client, tokenId, conditionId);
+                    if (sold) {
+                        console.log(`✅ COPY SELL | followed target | ${tokenId.substring(0, 14)}...`);
+                        logToFile(`COPY SELL: followed target wallet sell tokenId=${tokenId.substring(0, 18)}...`);
+                    }
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    console.error(`[Copy] Failed to sell on target SELL: ${msg}`);
+                    logToFile(`COPY SELL FAILED: ${msg}`);
+                }
+            } else if (!env.DRY_RUN && (closeResult?.paperSaved ?? 0) > 0) {
+                logToFile(`COPY SELL SKIPPED: paper-only close isolated from live wallet tokenId=${tokenId.substring(0, 18)}...`);
+            }
         }
         return;
     }
 
-    if (!sourceWallet || !(sourceWallet.toLowerCase() in WALLET_ORDER_SIZE)) {
+    reloadWalletsFromDashboard();
+    if (!sourceWallet || !isSourceWalletWatched(sourceWallet)) {
         tradesSkipped++;
-        logToFile(`SKIPPED: Wallet not in config - ${sourceWallet || "N/A"}`);
+        logToFile(`SKIPPED: No active account watches wallet - ${sourceWallet || "N/A"}`);
         return;
     }
     if (side === "BUY" && isMarketAlreadySold(tokenId)) {
         tradesSkipped++;
         logToFile(`SKIPPED: Market already sold (one buy+sell per market) - ${tokenId.substring(0, 14)}...`);
-        return;
-    }
-    if (side === "BUY" && isTokenAlreadyBought(tokenId, sourceWallet)) {
-        tradesSkipped++;
-        logToFile(`SKIPPED: Already bought this token for this wallet - ${tokenId.substring(0, 14)}...`);
         return;
     }
     const buyInProgressKey = tokenWalletKey(tokenId, sourceWallet);
@@ -426,24 +540,24 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
         logToFile(`SKIPPED: BUY in progress - ${tokenId.substring(0, 14)}...`);
         return;
     }
-    const configAmount = WALLET_ORDER_SIZE[sourceWallet.toLowerCase()];
-    if (side === "BUY" && (configAmount == null || configAmount <= 0)) {
-        tradesSkipped++;
-        logToFile(`SKIPPED: No order amount for wallet ${sourceWallet}`);
-        return;
-    }
     if (isProcessed(transactionHash, conditionId, tokenId)) {
         tradesSkipped++;
         logToFile(`SKIPPED: Already processed - ${transactionHash.substring(0, 10)}...`);
         return;
     }
-    markTransactionAsSeen(transactionHash, conditionId, tokenId);
     if (side === "BUY") tokenIdsBuyInProgress.add(buyInProgressKey);
     void notifyTelegramTargetTrade(trade);
 
-    // Bridge to v2 dashboard DB: record for paper/real accounts watching this wallet
+    // Bridge to dashboard DB — same trade the terminal will log as Copied / DRY RUN
+    let dashboardResult: HandleIncomingTradeResult = {
+        totalSaved: 0,
+        paperSaved: 0,
+        realSaved: 0,
+        paperPending: 0,
+        liveOrders: [],
+    };
     try {
-        await handleIncomingTrade({
+        dashboardResult = await handleIncomingTradeDetailed({
             sourceWallet: sourceWallet!,
             asset: tokenId,
             conditionId,
@@ -456,36 +570,58 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
             txHash: transactionHash,
             eventSlug: trade.eventSlug,
             title: trade.title,
+            timestamp: trade.timestamp,
+            sport: trade.sport,
+            sportTitle: trade.sportTitle,
+            league: trade.league,
+            marketType: trade.marketType,
         });
     } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`[Dashboard] Failed to record trade: ${msg}`);
     }
 
-    // DRY_RUN: dashboard recorded above, skip real order placement
+    if (dashboardResult.totalSaved === 0) {
+        console.error(`[Dashboard] Trade blocked by dashboard/strategy gate; skipping live order`);
+        tradesSkipped++;
+        markAsProcessed(transactionHash, conditionId, tokenId, false, sourceWallet);
+        if (side === "BUY") tokenIdsBuyInProgress.delete(buyInProgressKey);
+        return;
+        console.error(`[Dashboard] Copied in terminal but NOT written to DB — check account / config wallet match`);
+    }
+
+    // DRY_RUN: skip real order placement (dashboard row already saved above)
+    const dashboardSaved = dashboardResult.totalSaved;
     if (env.DRY_RUN) {
         tradesDetected++;
-        tradesCopied++;
-        logToFile(`[DRY RUN] Would BUY | ${trade.title || trade.slug || conditionId.substring(0, 20)}`);
+        if (dashboardResult.totalSaved > 0) tradesCopied++;
+        markAsProcessed(transactionHash, conditionId, tokenId, false, sourceWallet);
+        const msg = `[DRY RUN] Сделка только в дашборде (НЕ на Polymarket) | ${trade.title || trade.slug || conditionId.substring(0, 20)} | saved=${dashboardSaved}`;
+        console.log(`⚠️  ${msg}`);
+        logToFile(msg);
         if (side === "BUY") tokenIdsBuyInProgress.delete(buyInProgressKey);
         return;
     }
 
-    const price = trade.price || 0;
-    const t = parseFloat(TICK_SIZE);
-    // Aggressive prices to prioritize fill: BUY at max (1-tick), SELL at min (tick)
-    const orderPrice = side === "BUY" ? clampPrice(1 - t, TICK_SIZE) : clampPrice(t, TICK_SIZE);
-    // config.json value: ORDER_SIZE_IN_TOKENS=true → token amount; else → fixed pUSD
-    const orderSizeTokens = side === "BUY" && env.ORDER_SIZE_IN_TOKENS ? configAmount! : undefined;
-    let amountUsdc = 0;
-    if (side === "BUY") {
-        if (env.ORDER_SIZE_IN_TOKENS) {
-            amountUsdc = Math.max(1, configAmount! * price);
-        } else {
-            // ORDER_SIZE_IN_TOKENS=false: config value = fixed pUSD amount
-            amountUsdc = Math.max(1, configAmount!);
-        }
+    const liveOrder = dashboardResult.liveOrders[0];
+    if (!liveOrder) {
+        console.log(`[Dashboard] Paper-only trade isolated from live wallet; no real order placed`);
+        logToFile(`SKIPPED: Paper-only dashboard trade isolated from live wallet - ${tokenId.substring(0, 14)}...`);
+        tradesSkipped++;
+        markAsProcessed(transactionHash, conditionId, tokenId, false, sourceWallet);
+        if (side === "BUY") tokenIdsBuyInProgress.delete(buyInProgressKey);
+        return;
     }
+    if (dashboardResult.liveOrders.length > 1) {
+        logToFile(`WARN: ${dashboardResult.liveOrders.length} real accounts matched ${sourceWallet}; using first strategy account=${liveOrder.accountId}`);
+    }
+
+    const price = trade.price || 0;
+    // Live order size starts from the real account strategy in pUSD.
+    let amountUsdc = liveOrder.orderSizeUsd;
+    const strictOrderSize = liveOrder.strictOrderSize ?? liveOrder.strategyResult.strictOrderSize ?? true;
+    let orderPriceForSizing: number | undefined;
+    let orderOptions: { tickSize?: TickSize; negRisk?: boolean } = {};
 
     const t0 = Date.now();
     try {
@@ -494,20 +630,10 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
 
         const sourceWalletDisplay = sourceWallet ? ` [${sourceWallet.substring(0, 6)}...${sourceWallet.substring(38)}]` : "";
 
-        // Validate balance only when ORDER_SIZE_IN_TOKENS (amount depends on price)
-        if (env.ORDER_SIZE_IN_TOKENS) {
-            const availableUsdc = await getAvailableBalance(client, AssetType.COLLATERAL);
-            if (amountUsdc <= 0 || availableUsdc < amountUsdc) {
-                if (availableUsdc < amountUsdc) {
-                    tradesFailed++;
-                    logToFile(`FAILED: Insufficient balance`);
-                    return;
-                }
-            }
-        }
         if (amountUsdc <= 0) {
             tradesSkipped++;
             logToFile(`SKIPPED: Invalid amount`);
+            removeDashboardLiveOrder(liveOrder, "invalid amount");
             return;
         }
 
@@ -532,7 +658,23 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
             console.log(`SKIPPED: Could not fetch token price for BUY_THRESHOLD check`);
             logToFile(`SKIPPED: Could not fetch token price for BUY_THRESHOLD check`);
             tradesSkipped++;
+            removeDashboardLiveOrder(liveOrder, "price fetch failed");
             return;
+        }
+        let minShares = 0;
+        try {
+            const book = await client.getOrderBook(tokenId);
+            const tickSize = String(book?.tick_size || "0.01") as TickSize;
+            const negRisk = Boolean(book?.neg_risk);
+            orderOptions = { tickSize, negRisk };
+            const slippageMultiplier = 1 + env.BUY_SLIPPAGE_BPS / 10000;
+            if (currentPrice !== null) {
+                orderPriceForSizing = clampPrice(roundUpToTick(currentPrice * slippageMultiplier, tickSize), tickSize);
+            }
+            minShares = parseFloat(String(book?.min_order_size || "0"));
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            logToFile(`WARN: Could not fetch orderbook/min size for ${tokenId.substring(0, 18)}... ${msg}`);
         }
         if (currentPrice === null || currentPrice < env.BUY_THRESHOLD) {
             const key = tokenWalletKey(tokenId, sourceWallet);
@@ -546,13 +688,15 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
                     conditionId,
                     sourceWallet,
                     transactionHash,
-                    configAmount: configAmount!,
+                    configAmount: liveOrder.orderSizeUsd,
                     resolutionMinutes: resolution,
                     windowEndMs,
                 });
                 console.log(`📋 Pending BUY: tokenId ${tokenId.substring(0, 16)}... | ${resolution}m from now (until ${t.getHours()}:${String(t.getMinutes()).padStart(2, "0")}) | price ${currentPrice ?? "?"} < ${env.BUY_THRESHOLD} → will buy when price > threshold`);
                 logToFile(`PENDING_BUY: tokenId ${tokenId.substring(0, 20)}... price=${currentPrice} BUY_THRESHOLD=${env.BUY_THRESHOLD} resolution=${resolution}m`);
             }
+            removeDashboardLiveOrder(liveOrder, "pending buy threshold");
+            markAsProcessed(transactionHash, conditionId, tokenId, false, sourceWallet);
             return;
         }
 
@@ -560,52 +704,54 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
         console.log(`   CLOB price: ${currentPrice} (BUY_THRESHOLD: ${env.BUY_THRESHOLD})`);
         console.log(`   [perf] validation→ready: ${Date.now() - t0}ms`);
 
-        if (isTokenAlreadyBought(tokenId, sourceWallet)) {
-            tradesSkipped++;
+        const effectiveOrderPrice = orderPriceForSizing || currentPrice;
+        if (minShares > 0 && effectiveOrderPrice > 0) {
+            const currentShares = amountUsdc / effectiveOrderPrice;
+            if (currentShares < minShares) {
+                const requiredAmount = roundUpUsdCents(minShares * effectiveOrderPrice);
+                console.log(`   SKIP: min order $${requiredAmount.toFixed(2)} exceeds strategy $${amountUsdc.toFixed(2)}`);
+                logToFile(
+                    `SKIPPED: MIN_ORDER_EXCEEDS_STRATEGY token=${tokenId.substring(0, 18)}... ` +
+                    `strategy=$${amountUsdc.toFixed(2)} required=$${requiredAmount.toFixed(2)} ` +
+                    `(${currentShares.toFixed(4)} < min ${minShares} shares @ ${effectiveOrderPrice})`
+                );
+                if (!strictOrderSize) {
+                    logToFile(
+                        `INFO: strict_order_size is disabled, but auto-raise is blocked by policy. ` +
+                        `Trade skipped to respect strategy cap.`
+                    );
+                }
+                tradesSkipped++;
+                removeDashboardLiveOrder(liveOrder, "min order exceeds strategy size");
+                markAsProcessed(transactionHash, conditionId, tokenId, false, sourceWallet);
+                return;
+            }
+        }
+
+        const availableUsdc = await getAvailableBalance(client, AssetType.COLLATERAL);
+        if (availableUsdc < amountUsdc) {
+            tradesFailed++;
+            logToFile(`FAILED: Insufficient balance need=${amountUsdc.toFixed(2)} available=${availableUsdc.toFixed(2)}`);
+            removeDashboardLiveOrder(liveOrder, "insufficient balance");
             return;
         }
 
-        const orderOptions = { tickSize: TICK_SIZE, negRisk: NEG_RISK };
         let lastAttemptAmountUsdc = amountUsdc;
         const tOrderStart = Date.now();
         const response: any = await retryWithBackoff(
             async () => {
                 let orderAmountUsdc = amountUsdc;
-                if (!env.ORDER_SIZE_IN_TOKENS) {
-                    // Fixed pUSD from config – no price fetch
-                    orderAmountUsdc = amountUsdc;
-                    lastAttemptAmountUsdc = amountUsdc;
-                } else if (orderSizeTokens != null && orderSizeTokens > 0) {
-                    try {
-                        const currentPriceResp = await client.getPrice(tokenId, "BUY");
-                        const currentPriceRaw =
-                            typeof currentPriceResp === "number"
-                                ? currentPriceResp
-                                : (currentPriceResp?.price ?? currentPriceResp?.mid ?? price);
-                        const currentPrice =
-                            typeof currentPriceRaw === "number" && currentPriceRaw > 0
-                                ? clampPrice(currentPriceRaw, TICK_SIZE)
-                                : orderPrice;
-                        if (typeof currentPrice === "number" && currentPrice > 0) {
-                            orderAmountUsdc = Math.max(1, orderSizeTokens * currentPrice);
-                            lastAttemptAmountUsdc = orderAmountUsdc;
-                        }
-                    } catch (_) {
-                        orderAmountUsdc = lastAttemptAmountUsdc || amountUsdc;
-                    }
-                }
+                lastAttemptAmountUsdc = amountUsdc;
                 const marketOrder = {
                     tokenID: tokenId,
                     side: Side.BUY,
                     amount: orderAmountUsdc,
-                    price: orderPrice,
+                    price: effectiveOrderPrice,
                     orderType: ORDER_TYPE as OrderType.FOK | OrderType.FAK,
                 };
                 const result = await client.createAndPostMarketOrder(marketOrder, orderOptions, ORDER_TYPE);
-                if (result && typeof result === "object") {
-                    if ((result as any).data?.error) throw new Error(`API Error: ${(result as any).data.error}`);
-                    if ((result as any).status === 400) throw new Error(`Bad Request: ${(result as any).data?.error || "Unknown"}`);
-                }
+                const clobError = getClobPostError(result);
+                if (clobError) throw new Error(clobError);
                 return result;
             },
             ORDER_RETRY_ATTEMPTS,
@@ -613,32 +759,28 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
             `BUY $${amountUsdc.toFixed(2)} ${POLYMARKET_COLLATERAL_SHORT}`
         );
 
-        const isSuccess =
-            response &&
-            (response.status === "FILLED" ||
-                response.status === "PARTIALLY_FILLED" ||
-                response.status === "matched" ||
-                response.status === "MATCHED" ||
-                !response.status);
+        const isSuccess = isClobOrderSuccess(response);
 
         console.log(`   [perf] order placement: ${Date.now() - tOrderStart}ms`);
 
         if (isSuccess) {
             tradesDetected++;
             tradesCopied++;
-            let tokensReceived = response.takingAmount ? parseFloat(response.takingAmount) : lastAttemptAmountUsdc / price;
-            if (tokensReceived >= 1e6) tokensReceived = tokensReceived / 1e6;
-            const wasAlreadyBought = isTokenAlreadyBought(tokenId, sourceWallet);
+            let tokensReceived = normalizeClobAmount(response.takingAmount) ?? lastAttemptAmountUsdc / (effectiveOrderPrice || currentPrice || price || 1);
+            const usdcSpent = normalizeClobAmount(response.makingAmount) ?? lastAttemptAmountUsdc;
+            const fillPrice = tokensReceived > 0 ? usdcSpent / tokensReceived : (effectiveOrderPrice || currentPrice || price || 1);
             markAsProcessed(transactionHash, conditionId, tokenId, true, sourceWallet);
-            if (!wasAlreadyBought) {
-                try {
-                    addHoldings(conditionId, tokenId, tokensReceived);
-                } catch (_) {}
-            }
+            updateDashboardLiveOrderFill(liveOrder, usdcSpent, tokensReceived, fillPrice, "live fill");
+            try {
+                addHoldings(conditionId, tokenId, tokensReceived);
+            } catch (_) {}
             console.log(`✅ BUY | ${response.orderID || "N/A"} | ${tokensReceived.toFixed(2)} tokens @ price ${price} | processTrade: ${Date.now() - t0}ms`);
-            riskManagerStart(tokenId, conditionId, price);
+            if (env.RISK_MANAGER_ENABLED) {
+                riskManagerStart(tokenId, conditionId, price);
+            }
         } else {
             tradesFailed++;
+            removeDashboardLiveOrder(liveOrder, "order not filled");
             if (side === "BUY") removeFromBoughtTokenIds(tokenId, sourceWallet);
         }
     } catch (error) {
@@ -646,6 +788,7 @@ export async function processTrade(trade: TradeForProcess): Promise<void> {
         const msg = error instanceof Error ? error.message : String(error);
         console.log(`❌ ${msg.substring(0, 80)}`);
         logToFile(`FAILED: ${msg}`);
+        removeDashboardLiveOrder(liveOrder, msg);
         if (side === "BUY") removeFromBoughtTokenIds(tokenId, sourceWallet);
     } finally {
         if (side === "BUY") tokenIdsBuyInProgress.delete(tokenWalletKey(tokenId, sourceWallet));
@@ -676,59 +819,30 @@ async function executeBuyFromPending(client: ClobClient, pending: PendingBuy, cu
         pendingBuys.delete(key);
         return true;
     }
-    if (isTokenAlreadyBought(pending.tokenId, pending.sourceWallet)) {
-        pendingBuys.delete(key);
-        return true;
-    }
     tokenIdsBuyInProgress.add(key);
-    const t = parseFloat(TICK_SIZE);
-    const orderPrice = clampPrice(1 - t, TICK_SIZE);
-    const amountUsdc = env.ORDER_SIZE_IN_TOKENS
-        ? Math.max(1, pending.configAmount * currentPrice)
-        : Math.max(1, pending.configAmount);
-    const orderSizeTokens = env.ORDER_SIZE_IN_TOKENS ? pending.configAmount : undefined;
+    const amountUsdc = pending.configAmount;
     let lastAttemptAmountUsdc = amountUsdc;
     try {
         const response: any = await retryWithBackoff(
             async () => {
                 let orderAmountUsdc = amountUsdc;
-                if (env.ORDER_SIZE_IN_TOKENS && orderSizeTokens != null && orderSizeTokens > 0) {
-                    try {
-                        const priceResp = await client.getPrice(pending.tokenId, "BUY");
-                        const cp = parsePriceFromResponse(priceResp);
-                        if (typeof cp === "number" && cp > 0) {
-                            orderAmountUsdc = Math.max(1, orderSizeTokens * clampPrice(cp, TICK_SIZE));
-                            lastAttemptAmountUsdc = orderAmountUsdc;
-                        }
-                    } catch (_) {
-                        orderAmountUsdc = lastAttemptAmountUsdc || amountUsdc;
-                    }
-                }
+                lastAttemptAmountUsdc = amountUsdc;
                 const marketOrder = {
                     tokenID: pending.tokenId,
                     side: Side.BUY,
                     amount: orderAmountUsdc,
-                    price: orderPrice,
                     orderType: ORDER_TYPE as OrderType.FOK | OrderType.FAK,
                 };
-                const result = await client.createAndPostMarketOrder(marketOrder, { tickSize: TICK_SIZE, negRisk: NEG_RISK }, ORDER_TYPE);
-                if (result && typeof result === "object") {
-                    if ((result as any).data?.error) throw new Error(`API Error: ${(result as any).data.error}`);
-                    if ((result as any).status === 400) throw new Error(`Bad Request: ${(result as any).data?.error || "Unknown"}`);
-                }
+                const result = await client.createAndPostMarketOrder(marketOrder, {}, ORDER_TYPE);
+                const clobError = getClobPostError(result);
+                if (clobError) throw new Error(clobError);
                 return result;
             },
             ORDER_RETRY_ATTEMPTS,
             ORDER_RETRY_DELAY_MS,
             `Pending BUY $${amountUsdc.toFixed(2)} ${POLYMARKET_COLLATERAL_SHORT}`
         );
-        const isSuccess =
-            response &&
-            (response.status === "FILLED" ||
-                response.status === "PARTIALLY_FILLED" ||
-                response.status === "matched" ||
-                response.status === "MATCHED" ||
-                !response.status);
+        const isSuccess = isClobOrderSuccess(response);
         if (isSuccess) {
             tradesDetected++;
             tradesCopied++;
@@ -740,7 +854,9 @@ async function executeBuyFromPending(client: ClobClient, pending: PendingBuy, cu
             } catch (_) {}
             console.log(`✅ Pending BUY | ${response.orderID || "N/A"} | ${tokensReceived.toFixed(2)} tokens @ ${currentPrice} (price > BUY_THRESHOLD)`);
             logToFile(`PENDING_BUY_FILLED: tokenId ${pending.tokenId.substring(0, 20)}...`);
-            riskManagerStart(pending.tokenId, pending.conditionId, currentPrice, pending.resolutionMinutes);
+            if (env.RISK_MANAGER_ENABLED) {
+                riskManagerStart(pending.tokenId, pending.conditionId, currentPrice, pending.resolutionMinutes);
+            }
             pendingBuys.delete(key);
             return true;
         }
